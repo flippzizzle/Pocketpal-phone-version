@@ -226,28 +226,47 @@ class StudioRepairOrchestrator(
         val systemPrompt = buildToolSystemPrompt(targetPlatformLabel, extraMemoryBlock)
         var executor = StudioToolExecutor(initialFiles)
         val allToolsExecuted = mutableListOf<String>()
-        val conversationTurns = mutableListOf<Pair<String, String>>()
         var lastModelOutput = ""
+        var lastRoundFeedback = ""
         var lastVerification: PreviewVerificationResult? = null
         var bestFiles = initialFiles
+        var bestValidation = preValidation
         var bestDelta: RepairDeltaComparator.DeltaEvaluation? = null
         var iterationsRun = 0
-
-        var nextUserPrompt = buildInitialUserPrompt(
-            projectName = project.name,
-            activeFileName = activeFileName,
-            task = task,
-            allFiles = initialFiles,
-            deduplicatedErrors = baselineRuntimeErrors,
-            validationReport = preValidation,
-            history = history,
-            maxBudgetChars = maxContextChars
-        )
 
         try {
             for (iteration in 1..maxIterations) {
                 currentCoroutineContext().ensureActive()
                 iterationsRun = iteration
+
+                val currentFiles = executor.snapshotWorkingFiles()
+                val currentValidation = WebCodeValidator.validateProjectFiles(currentFiles)
+                val currentRuntimeErrors = lastVerification?.runtimeErrors ?: baselineRuntimeErrors
+                val stepPrompt = if (iteration == 1) {
+                    buildInitialUserPrompt(
+                        projectName = project.name,
+                        activeFileName = activeFileName,
+                        task = task,
+                        allFiles = currentFiles,
+                        deduplicatedErrors = currentRuntimeErrors,
+                        validationReport = currentValidation,
+                        history = history,
+                        maxBudgetChars = maxContextChars
+                    )
+                } else {
+                    buildIterationPrompt(
+                        projectName = project.name,
+                        activeFileName = activeFileName,
+                        task = task,
+                        iteration = iteration,
+                        previousFeedback = lastRoundFeedback,
+                        allFiles = currentFiles,
+                        deduplicatedErrors = currentRuntimeErrors,
+                        validationReport = currentValidation,
+                        maxBudgetChars = maxContextChars
+                    )
+                }
+
                 onProgress(
                     RepairProgressUpdate(
                         iteration = iteration,
@@ -257,10 +276,11 @@ class StudioRepairOrchestrator(
                     )
                 )
 
+                // Always keep historyTurns empty so each self-contained iteration fits safely under 4096 KV cache
                 val genResult = inferenceClient.generate(
                     systemInstruction = systemPrompt,
-                    historyTurns = conversationTurns.takeLast(4),
-                    userPrompt = nextUserPrompt,
+                    historyTurns = emptyList(),
+                    userPrompt = stepPrompt,
                     useCodingPreset = useCodingPreset,
                     onChunk = { partial ->
                         onProgress(
@@ -464,17 +484,12 @@ class StudioRepairOrchestrator(
                     roundFeedback.appendLine("VERIFICATION NOT PASSED: Do NOT call finish until errors are patched and verified.")
                 }
 
-                conversationTurns.add("user" to nextUserPrompt.take(3500))
-                conversationTurns.add("model" to lastModelOutput.take(2500))
-
-                nextUserPrompt = buildString {
-                    appendLine("Tool & Verification Feedback from Iteration $iteration:")
-                    appendLine(roundFeedback.toString().trim())
+                lastRoundFeedback = buildString {
+                    appendLine(roundFeedback.toString().trim().take(900))
                     if (genResult.abortedReason != null) {
-                        appendLine("NOTE: Previous stream hit guard (${genResult.abortedReason}). Keep patch concise using `patch_file` only.")
+                        appendLine("NOTE: Previous stream hit guard (${genResult.abortedReason}). Keep patch concise using `patch_file`.")
                     }
-                    appendLine("\nDiagnose any remaining errors above and emit targeted `patch_file` / `replace_lines` / `read_file` tool calls.")
-                }
+                }.trim()
             }
 
             // Bounded retries exhausted -> determine honest final status
@@ -632,7 +647,238 @@ class StudioRepairOrchestrator(
             history = history,
             maxBudgetChars = maxBudgetChars
         )
-        return "TASK: $task\n\n$context\n\nInspect the files and errors above, then emit targeted ```tool_call``` JSON to diagnose and fix."
+        return "TASK: $task\n\n$context\n\nInspect the lines and errors above, then emit targeted ```tool_call``` JSON (`patch_file`, `replace_lines`, or `read_file`) to fix cleanly."
+    }
+
+    private fun buildIterationPrompt(
+        projectName: String,
+        activeFileName: String,
+        task: String,
+        iteration: Int,
+        previousFeedback: String,
+        allFiles: Map<String, String>,
+        deduplicatedErrors: List<DeduplicatedLogEntry>,
+        validationReport: ValidationReport,
+        maxBudgetChars: Int
+    ): String {
+        val context = StudioContextBuilder.buildPromptContext(
+            projectName = projectName,
+            activeFileName = activeFileName,
+            allFiles = allFiles,
+            deduplicatedErrors = deduplicatedErrors,
+            validationReport = validationReport,
+            history = null,
+            maxBudgetChars = maxBudgetChars,
+            maxTokenBudget = 1_550
+        )
+        return buildString {
+            appendLine("TASK (Retry $iteration): $task")
+            if (previousFeedback.isNotBlank()) {
+                appendLine()
+                appendLine("=== FEEDBACK FROM PREVIOUS ATTEMPT ===")
+                appendLine(previousFeedback)
+            }
+            appendLine()
+            appendLine(context)
+            appendLine()
+            appendLine("Emit targeted ```tool_call``` JSON (`patch_file` or `replace_lines`) to resolve any remaining errors.")
+        }.trim()
+    }
+
+    /**
+     * Generates a complete playable HTML5 (or Anbernic) game in cleanly separated files without
+     * dumping unrelated current project files into context, then validates & auto-repairs it via
+     * live Preview verification.
+     */
+    suspend fun runCreateAndVerifyGame(
+        project: CodingProjectEntity,
+        gameIdeaPrompt: String,
+        targetPlatformLabel: String,
+        extraMemoryBlock: String,
+        maxContextChars: Int,
+        useCodingPreset: Boolean,
+        previewVerifier: suspend (CodingProjectEntity, PreviewBundleResult) -> PreviewVerificationResult,
+        onProgress: (RepairProgressUpdate) -> Unit
+    ): AutonomousRepairReport {
+        val isNativeAnbernic = targetPlatformLabel.contains("Native", ignoreCase = true)
+        val systemPrompt = buildString {
+            appendLine("You are PocketPal HTML5 Game Builder running locally on Android.")
+            appendLine("Target Platform: $targetPlatformLabel.")
+            appendLine("Create a COMPLETE, REAL, PLAYABLE game — zero placeholders, zero TODOs, zero external URLs or images.")
+            if (isNativeAnbernic) {
+                appendLine("Emit complete `launch.sh` (#!/bin/sh) and `main.py` (Pygame 640x480 with procedural graphics + joystick/keyboard) fenced code blocks or `write_file` tool calls.")
+            } else {
+                appendLine("Emit 3 concise, complete files (`index.html`, `style.css`, `game.js`) via ```html / ```css / ```javascript code blocks or ```tool_call``` `write_file` JSON:")
+                appendLine("- `index.html`: <= 25 lines linking `style.css`, `<canvas id=\"game\">`, HUD (`#score`), touch/restart button if needed, and `<script src=\"game.js\"></script>`.")
+                appendLine("- `style.css`: <= 35 lines responsive layout (`body { margin:0; overflow:hidden; touch-action:none; }`, visible full-viewport canvas).")
+                appendLine("- `game.js`: <= 140 lines clean ES5/ES6 with procedural Canvas 2D visuals, player input (touch/pointer + keyboard), obstacle/collectible logic, collision, score, game-over/restart, and `requestAnimationFrame` loop.")
+            }
+            if (extraMemoryBlock.isNotBlank()) {
+                appendLine()
+                appendLine(extraMemoryBlock.take(500))
+            }
+        }
+
+        val initialGenPrompt = "Build this complete playable game now: $gameIdeaPrompt\nMake sure every bracket, parenthesis, quote, and DOM element ID matches cleanly."
+        onProgress(RepairProgressUpdate(1, 3, "Generating complete game code with Coding Preset..."))
+
+        val genResult = inferenceClient.generate(
+            systemInstruction = systemPrompt,
+            historyTurns = emptyList(),
+            userPrompt = initialGenPrompt,
+            useCodingPreset = useCodingPreset,
+            onChunk = { partial ->
+                onProgress(
+                    RepairProgressUpdate(
+                        iteration = 1,
+                        maxIterations = 3,
+                        phaseLabel = "Writing HTML/CSS/JS game files...",
+                        streamingText = partial
+                    )
+                )
+            }
+        )
+
+        if (genResult.cancelled) {
+            throw CancellationException("Cancelled by user")
+        }
+        if (genResult.error != null && genResult.text.isBlank()) {
+            val emptyVal = ValidationReport(emptyList())
+            return AutonomousRepairReport(
+                outcomeStatus = RepairOutcomeStatus.BLOCKED_OR_FAILED,
+                checkpointId = "",
+                iterationsRun = 1,
+                toolsExecuted = listOf("generate(err)"),
+                modifiedFiles = emptySet(),
+                preErrorCount = 0,
+                postErrorCount = 0,
+                validationReport = emptyVal,
+                verificationResult = null,
+                finalModelOutput = genResult.error,
+                summary = "Game generation failed: ${genResult.error}",
+                rolledBack = false
+            )
+        }
+
+        val rawText = genResult.text
+        val parsedTools = StudioToolParser.parseToolCalls(rawText)
+        val generatedFiles = linkedMapOf<String, String>()
+        if (parsedTools.isNotEmpty()) {
+            parsedTools.forEach { call ->
+                if (call.tool == "write_file" || call.tool == "create_file") {
+                    val fName = call.args.optString("name", call.args.optString("file", "")).trim()
+                    val content = call.args.optString("content", "")
+                    if (WebCodeValidator.isValidSafeFileName(fName) && content.isNotBlank() &&
+                        WebCodeValidator.validateContentMatchesFilename(fName, content) == null
+                    ) {
+                        generatedFiles[fName] = content
+                    }
+                }
+            }
+        }
+        if (generatedFiles.isEmpty()) {
+            CodeBundleExtractor.extract(rawText)?.files?.forEach { (k, v) ->
+                if (WebCodeValidator.isValidSafeFileName(k) &&
+                    WebCodeValidator.validateContentMatchesFilename(k, v) == null
+                ) {
+                    generatedFiles[k] = v
+                }
+            }
+        }
+
+        if (generatedFiles.isEmpty()) {
+            val emptyVal = ValidationReport(emptyList())
+            return AutonomousRepairReport(
+                outcomeStatus = RepairOutcomeStatus.BLOCKED_OR_FAILED,
+                checkpointId = "",
+                iterationsRun = 1,
+                toolsExecuted = listOf("extract(none)"),
+                modifiedFiles = emptySet(),
+                preErrorCount = 0,
+                postErrorCount = 0,
+                validationReport = emptyVal,
+                verificationResult = null,
+                finalModelOutput = rawText,
+                summary = "AI response did not contain valid HTML/CSS/JS game files. Try a simpler prompt or use a Studio template.",
+                rolledBack = false
+            )
+        }
+
+        // Write generated files directly into the project (saving checkpoint first)
+        val cp = workspace.createCheckpoint(project, "Before AI Game Build")
+        workspace.writeMultipleFiles(project, generatedFiles)
+
+        // Ensure index.html exists for web games if model only returned game.js / style.css
+        if (!isNativeAnbernic && "index.html" !in generatedFiles) {
+            val fallbackHtml = buildString {
+                appendLine("<!DOCTYPE html>")
+                appendLine("<html lang=\"en\"><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no\"><title>${project.name}</title>")
+                if ("style.css" in generatedFiles) appendLine("<link rel=\"stylesheet\" href=\"style.css\">")
+                appendLine("</head><body><canvas id=\"game\"></canvas>")
+                if ("game.js" in generatedFiles) appendLine("<script src=\"game.js\"></script>")
+                appendLine("</body></html>")
+            }
+            workspace.writeFile(project, "index.html", fallbackHtml)
+        }
+
+        val allAfterWrite = workspace.readAllProjectFiles(project)
+        val staticReport = WebCodeValidator.validateProjectFiles(allAfterWrite)
+
+        if (isNativeAnbernic) {
+            return AutonomousRepairReport(
+                outcomeStatus = if (staticReport.isValid) RepairOutcomeStatus.APPLIED_UNVERIFIED else RepairOutcomeStatus.BLOCKED_OR_FAILED,
+                checkpointId = cp.id,
+                iterationsRun = 1,
+                toolsExecuted = listOf("create_native_game"),
+                modifiedFiles = generatedFiles.keys,
+                preErrorCount = staticReport.errors.size,
+                postErrorCount = staticReport.errors.size,
+                validationReport = staticReport,
+                verificationResult = null,
+                finalModelOutput = rawText,
+                summary = if (staticReport.isValid) "Built native RG35XXSP game bundle (${generatedFiles.keys.joinToString(", ")})." else staticReport.summaryText(),
+                rolledBack = false
+            )
+        }
+
+        var runtimeVerify: PreviewVerificationResult? = null
+        if (staticReport.isValid) {
+            onProgress(RepairProgressUpdate(1, 3, "Running live Preview smoke test on new game...", streamingText = rawText))
+            val bundle = workspace.buildPreviewHtmlWithSourceMap(project, injectDebugBridge = true)
+            runtimeVerify = previewVerifier(project, bundle)
+            if (runtimeVerify.passed && runtimeVerify.runtimeErrors.none { it.severity == ConsoleSeverity.ERROR }) {
+                return AutonomousRepairReport(
+                    outcomeStatus = RepairOutcomeStatus.VERIFIED_FIXED,
+                    checkpointId = cp.id,
+                    iterationsRun = 1,
+                    toolsExecuted = listOf("create_game", "preview_smoke_test(ok)"),
+                    modifiedFiles = generatedFiles.keys,
+                    preErrorCount = 0,
+                    postErrorCount = 0,
+                    validationReport = staticReport,
+                    verificationResult = runtimeVerify,
+                    finalModelOutput = rawText,
+                    summary = "Built & verified playable HTML5 game (${generatedFiles.keys.joinToString(", ")}) with 0 errors!",
+                    rolledBack = false
+                )
+            }
+        }
+
+        // Static or runtime errors detected on newly generated game -> auto-repair cleanly!
+        val baselineErrs = runtimeVerify?.runtimeErrors.orEmpty()
+        return runAutonomousTask(
+            project = project,
+            task = "Fix all syntax and runtime errors in this newly generated game so it runs cleanly in Preview.",
+            activeFileName = if ("game.js" in allAfterWrite) "game.js" else "index.html",
+            targetPlatformLabel = targetPlatformLabel,
+            extraMemoryBlock = "",
+            baselineRuntimeErrors = baselineErrs,
+            maxContextChars = maxContextChars,
+            useCodingPreset = true,
+            maxIterations = 3,
+            previewVerifier = previewVerifier,
+            onProgress = onProgress
+        )
     }
 }
 

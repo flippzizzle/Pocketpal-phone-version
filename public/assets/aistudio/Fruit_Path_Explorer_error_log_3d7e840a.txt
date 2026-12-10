@@ -1,0 +1,57 @@
+=== PocketPal Studio Error & Verification Log ===
+Generated: 2026-12-10 12:42:01 EST
+Project: Fruit Path Explorer
+Target Platform: HTML5 Procedural + Touch
+
+--- Static Validation ---
+Static validation: 5 error(s), 0 warning(s)
+- [ERROR] index.html:126 (JS_MISMATCHED_BRACKET): Mismatched ')' (expected closing pair for '{' opened on line 74).
+- [ERROR] index.html:145 (JS_UNEXPECTED_CLOSE): Unexpected closing '}' in JavaScript.
+- [ERROR] index.html:281 (JS_MISMATCHED_BRACKET): Mismatched ']' (expected closing pair for '{' opened on line 235).
+- [ERROR] index.html:286 (JS_MISMATCHED_BRACKET): Mismatched '}' (expected closing pair for '(' opened on line 228).
+- [ERROR] index.html:286 (JS_MISMATCHED_BRACKET): Mismatched ')' (expected closing pair for '{' opened on line 128).
+
+--- Latest Live Preview Functional Verification ---
+Status: FAILED
+DOM readyState=complete, nodes=6, canvases=1/1, frameTick=true
+  * 1 runtime console error(s) captured
+
+--- Deduplicated Console & Runtime Events (1) ---
+[12:41:58] ERROR (index.html:127) [x16]: Uncaught SyntaxError: Unexpected token ')'
+
+--- Repair Attempt History (7) ---
+[2026-12-10 12:41:45] Blocked / Incomplete (1 iter, tools=)
+  Prompt: Diagnose and fix all static validation and runtime console errors cleanly.
+  Before errors (6): STATIC|index.html:126|JS_MISMATCHED_BRACKET; STATIC|index.html:145|JS_UNEXPECTED_CLOSE; STATIC|index.html:281|JS_MISMATCHED_BRACKET; STATIC|index.html:286|JS_MISMATCHED_BRACKET; STATIC|index.html:286|JS_MISMATCHED_BRACKET; ERROR|index.html:127|uncaught syntaxerror: unexpected token ')'
+  After errors (5): STATIC|index.html:126|JS_MISMATCHED_BRACKET; STATIC|index.html:145|JS_UNEXPECTED_CLOSE; STATIC|index.html:281|JS_MISMATCHED_BRACKET; STATIC|index.html:286|JS_MISMATCHED_BRACKET; STATIC|index.html:286|JS_MISMATCHED_BRACKET
+  Summary: Inference failed: Status Code: 3. Message: Input token ids are too long. Exceeding the maximum number of tokens allowed: 4591 >= 4096
+[2026-12-10 12:41:55] Blocked / Incomplete (1 iter, tools=)
+  Prompt: Diagnose and fix all static validation and runtime console errors cleanly.
+  Before errors (6): STATIC|index.html:126|JS_MISMATCHED_BRACKET; STATIC|index.html:145|JS_UNEXPECTED_CLOSE; STATIC|index.html:281|JS_MISMATCHED_BRACKET; STATIC|index.html:286|JS_MISMATCHED_BRACKET; STATIC|index.html:286|JS_MISMATCHED_BRACKET; ERROR|index.html:127|uncaught syntaxerror: unexpected token ')'
+  After errors (5): STATIC|index.html:126|JS_MISMATCHED_BRACKET; STATIC|index.html:145|JS_UNEXPECTED_CLOSE; STATIC|index.html:281|JS_MISMATCHED_BRACKET; STATIC|index.html:286|JS_MISMATCHED_BRACKET; STATIC|index.html:286|JS_MISMATCHED_BRACKET
+  Summary: Inference failed: Status Code: 3. Message: Input token ids are too long. Exceeding the maximum number of tokens allowed: 4693 >= 4096
+[2026-12-10 12:41:56] Blocked / Incomplete (1 iter, tools=)
+  Prompt: Diagnose and fix all static validation and runtime console errors cleanly.
+  Before errors (6): STATIC|index.html:126|JS_MISMATCHED_BRACKET; STATIC|index.html:145|JS_UNEXPECTED_CLOSE; STATIC|index.html:281|JS_MISMATCHED_BRACKET; STATIC|index.html:286|JS_MISMATCHED_BRACKET; STATIC|index.html:286|JS_MISMATCHED_BRACKET; ERROR|index.html:127|uncaught syntaxerror: unexpected token ')'
+  After errors (5): STATIC|index.html:126|JS_MISMATCHED_BRACKET; STATIC|index.html:145|JS_UNEXPECTED_CLOSE; STATIC|index.html:281|JS_MISMATCHED_BRACKET; STATIC|index.html:286|JS_MISMATCHED_BRACKET; STATIC|index.html:286|JS_MISMATCHED_BRACKET
+  Summary: Inference failed: Status Code: 3. Message: Input token ids are too long. Exceeding the maximum number of tokens allowed: 4744 >= 4096
+[2026-12-10 12:41:57] Blocked / Incomplete (1 iter, tools=)
+  Prompt: Diagnose and fix all static validation and runtime console errors cleanly.
+  Before errors (6): STATIC|index.html:126|JS_MISMATCHED_BRACKET; STATIC|index.html:145|JS_UNEXPECTED_CLOSE; STATIC|index.html:281|JS_MISMATCHED_BRACKET; STATIC|index.html:286|JS_MISMATCHED_BRACKET; STATIC|index.html:286|JS_MISMATCHED_BRACKET; ERROR|index.html:127|uncaught syntaxerror: unexpected token ')'
+  After errors (5): STATIC|index.html:126|JS_MISMATCHED_BRACKET; STATIC|index.html:145|JS_UNEXPECTED_CLOSE; STATIC|index.html:281|JS_MISMATCHED_BRACKET; STATIC|index.html:286|JS_MISMATCHED_BRACKET; STATIC|index.html:286|JS_MISMATCHED_BRACKET
+  Summary: Inference failed: Status Code: 3. Message: Input token ids are too long. Exceeding the maximum number of tokens allowed: 4796 >= 4096
+[2026-12-10 12:41:58] Blocked / Incomplete (1 iter, tools=)
+  Prompt: Diagnose and fix all static validation and runtime console errors cleanly.
+  Before errors (6): STATIC|index.html:126|JS_MISMATCHED_BRACKET; STATIC|index.html:145|JS_UNEXPECTED_CLOSE; STATIC|index.html:281|JS_MISMATCHED_BRACKET; STATIC|index.html:286|JS_MISMATCHED_BRACKET; STATIC|index.html:286|JS_MISMATCHED_BRACKET; ERROR|index.html:127|uncaught syntaxerror: unexpected token ')'
+  After errors (5): STATIC|index.html:126|JS_MISMATCHED_BRACKET; STATIC|index.html:145|JS_UNEXPECTED_CLOSE; STATIC|index.html:281|JS_MISMATCHED_BRACKET; STATIC|index.html:286|JS_MISMATCHED_BRACKET; STATIC|index.html:286|JS_MISMATCHED_BRACKET
+  Summary: Inference failed: Status Code: 3. Message: Input token ids are too long. Exceeding the maximum number of tokens allowed: 4797 >= 4096
+[2026-12-10 12:41:58] Blocked / Incomplete (1 iter, tools=)
+  Prompt: Diagnose and fix all static validation and runtime console errors cleanly.
+  Before errors (6): STATIC|index.html:126|JS_MISMATCHED_BRACKET; STATIC|index.html:145|JS_UNEXPECTED_CLOSE; STATIC|index.html:281|JS_MISMATCHED_BRACKET; STATIC|index.html:286|JS_MISMATCHED_BRACKET; STATIC|index.html:286|JS_MISMATCHED_BRACKET; ERROR|index.html:127|uncaught syntaxerror: unexpected token ')'
+  After errors (5): STATIC|index.html:126|JS_MISMATCHED_BRACKET; STATIC|index.html:145|JS_UNEXPECTED_CLOSE; STATIC|index.html:281|JS_MISMATCHED_BRACKET; STATIC|index.html:286|JS_MISMATCHED_BRACKET; STATIC|index.html:286|JS_MISMATCHED_BRACKET
+  Summary: Inference failed: Status Code: 3. Message: Input token ids are too long. Exceeding the maximum number of tokens allowed: 4797 >= 4096
+[2026-12-10 12:41:58] Blocked / Incomplete (1 iter, tools=)
+  Prompt: Diagnose and fix all static validation and runtime console errors cleanly.
+  Before errors (6): STATIC|index.html:126|JS_MISMATCHED_BRACKET; STATIC|index.html:145|JS_UNEXPECTED_CLOSE; STATIC|index.html:281|JS_MISMATCHED_BRACKET; STATIC|index.html:286|JS_MISMATCHED_BRACKET; STATIC|index.html:286|JS_MISMATCHED_BRACKET; ERROR|index.html:127|uncaught syntaxerror: unexpected token ')'
+  After errors (5): STATIC|index.html:126|JS_MISMATCHED_BRACKET; STATIC|index.html:145|JS_UNEXPECTED_CLOSE; STATIC|index.html:281|JS_MISMATCHED_BRACKET; STATIC|index.html:286|JS_MISMATCHED_BRACKET; STATIC|index.html:286|JS_MISMATCHED_BRACKET
+  Summary: Inference failed: Status Code: 3. Message: Input token ids are too long. Exceeding the maximum number of tokens allowed: 4797 >= 4096

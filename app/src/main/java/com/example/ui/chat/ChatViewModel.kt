@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.PocketPalApplication
 import com.example.ai.EnginePhase
+import com.example.ai.GenerationOptions
 import com.example.data.db.ChatMessageEntity
 import com.example.data.db.ConversationEntity
 import com.example.data.db.MemoryCategory
@@ -498,11 +499,17 @@ class ChatViewModel(private val app: PocketPalApplication) : ViewModel() {
 
             _uiState.update { it.copy(isGenerating = true, streamingText = "") }
 
+            val isCodingPrompt = isCodingOrGamePrompt(text)
             val result = app.inferenceEngine.generateStreaming(
                 systemInstruction = systemPrompt,
                 historyMessages = recentHistory,
                 userPrompt = modelUserPrompt,
                 settings = settings,
+                options = GenerationOptions(
+                    useCodingPreset = isCodingPrompt && settings.codingPresetEnabled,
+                    maxOutputChars = 14_000,
+                    enableRepetitionGuard = true
+                ),
                 onChunk = { partial ->
                     _uiState.update { it.copy(streamingText = partial) }
                 }
@@ -631,8 +638,8 @@ class ChatViewModel(private val app: PocketPalApplication) : ViewModel() {
                 InternetMode.AUTOMATIC -> "Internet Access Status: AUTOMATIC (Wikimedia & Open-Meteo lookups are enabled automatically; any retrieved results appear below in [EXTERNAL WEB REFERENCE]). Never say internet is in Offline Only mode."
             }
             appendLine(netLine)
-            appendLine("INTEGRATED STUDIO & ANBERNIC RG35XXSP CAPABILITY: This app has an integrated Studio with Live Preview, a JavaScript Debugger, single-file HTML5 export, and ZIP bundle export right on the device. NEVER say you cannot write, create, or test games or apps, and NEVER tell the user to save files on a desktop PC. ")
-            appendLine("- For HTML5 games (including Anbernic RG35XXSP self-contained HTML5 games): make them 100% self-contained with zero external URLs or images; generate procedural maps (BSP rooms, cellular automata, or seeded noise) and procedural Canvas pixel/vector graphics + WebAudio chiptune SFX; support BOTH keyboard/Gamepad D-Pad+ABXY (Arrow keys, KeyZ/KeyX/KeyA/KeyS, Enter, Shift, navigator.getGamepads) AND touch pointer controls (`touch-action: none`, `pointerdown`/`pointermove`/`pointerup`). Output `index.html`, `style.css`, and `game.js` fenced blocks labeled cleanly.")
+            appendLine("INTEGRATED STUDIO & ANBERNIC RG35XXSP CAPABILITY: This app has an integrated Studio with Live Preview, a JavaScript Debugger, single-file HTML5 export, and ZIP bundle export right on the device. NEVER say you cannot write, create, or test games or apps, and NEVER tell the user to save files on a desktop PC.")
+            appendLine("- For HTML5 games (including Anbernic RG35XXSP self-contained HTML5 games): make them 100% playable, complete (zero TODO placeholders), and self-contained with zero external URLs or images. Keep code concise and cleanly split into `index.html` (<=25 lines), `style.css` (<=35 lines), and `game.js` (<=140 lines) with matching element IDs and balanced brackets; generate procedural Canvas visuals/maps + WebAudio SFX; support BOTH keyboard/Gamepad D-Pad+ABXY AND touch pointer controls (`touch-action: none`, `pointerdown`/`pointermove`/`pointerup`).")
             appendLine("- For native Anbernic RG35XXSP standalone apps (Allwinner H700 ARM64, 1GB RAM, 640x480 4:3, muOS/Knulli/Stock OS): output `launch.sh` (`#!/bin/sh` launching `python3` or compiled binary) and `main.py` (Pygame/SDL2 640x480 with procedural map/graphics + `pygame.joystick` D-pad/ABXY/Start/Select + keyboard fallback), plus `README_RG35XXSP.txt` if helpful.")
             appendLine("Let the user know they can tap 'Build & Play in Studio' or 'Save RG35XXSP App in Studio' right below your message.")
             appendLine("CRITICAL HONESTY RULE: Only state facts you know or that appear in [PERMANENT MEMORY CONTEXT] or [EXTERNAL WEB REFERENCE]. If information is missing (such as an untaught fictional creature detail or unknown fact), clearly say you do not know rather than inventing an answer.")
@@ -646,6 +653,12 @@ class ChatViewModel(private val app: PocketPalApplication) : ViewModel() {
                 appendLine(webBlock)
             }
         }.trim()
+    }
+
+    private fun isCodingOrGamePrompt(text: String): Boolean {
+        val lower = text.lowercase()
+        val keywords = listOf("html", "javascript", "css", "game", "canvas", "code", "script", "python", "pygame", "anbernic", "rg35xxsp", "debug", "bug", "function ")
+        return keywords.any { lower.contains(it) }
     }
 
     private fun parseIdArray(json: String): List<Long> {

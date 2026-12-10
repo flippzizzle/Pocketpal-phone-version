@@ -98,3 +98,150 @@ class RepetitionGuard(
         }
     }
 }
+
+/**
+ * Conservative, code-aware token estimator and input-window fitter to prevent
+ * LiteRT-LM `Input token ids are too long (>= 4096)` failures on Gemma 4 E4B.
+ */
+object TokenBudget {
+    const val SAFE_MAX_INPUT_TOKENS = 2_650
+    const val STUDIO_CONTEXT_TOKEN_BUDGET = 1_650
+
+    fun estimateTokens(text: String): Int {
+        if (text.isEmpty()) return 0
+        var tokens = 0f
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            when {
+                c.isLetterOrDigit() || c == '_' -> {
+                    val start = i
+                    while (i < text.length && (text[i].isLetterOrDigit() || text[i] == '_')) i++
+                    val len = i - start
+                    tokens += ((len + 2) / 3).coerceAtLeast(1)
+                }
+                c == '\n' -> {
+                    tokens += 0.6f
+                    i++
+                }
+                c.isWhitespace() -> {
+                    while (i < text.length && text[i].isWhitespace() && text[i] != '\n') i++
+                    tokens += 0.45f
+                }
+                else -> {
+                    tokens += 1.0f
+                    i++
+                }
+            }
+        }
+        return (tokens * 1.08f).toInt() + 6
+    }
+
+    fun compactTextToTokenLimit(text: String, maxTokens: Int): String {
+        if (maxTokens <= 32) return text.take(96)
+        if (estimateTokens(text) <= maxTokens) return text
+        val lines = text.lines()
+        if (lines.size <= 4) {
+            // Character-proportion trim for single massive lines
+            val est = estimateTokens(text).coerceAtLeast(1)
+            val targetChars = ((text.length.toLong() * maxTokens * 85L) / (est * 100L)).toInt().coerceAtLeast(120)
+            val head = targetChars / 2
+            val tail = targetChars - head
+            return text.take(head) + "\n...[trimmed to fit 4096-token window]...\n" + text.takeLast(tail)
+        }
+
+        // Preserve top 55% of allowed tokens and bottom 40% (so Task + Prompt tail stay intact)
+        val topBudget = (maxTokens * 55) / 100
+        val bottomBudget = (maxTokens * 38) / 100
+
+        val headLines = mutableListOf<String>()
+        var headTok = 0
+        for (line in lines) {
+            val lt = estimateTokens(line) + 1
+            if (headTok + lt > topBudget && headLines.isNotEmpty()) break
+            headLines.add(line)
+            headTok += lt
+        }
+
+        val tailLines = mutableListOf<String>()
+        var tailTok = 0
+        for (idx in lines.lastIndex downTo headLines.size) {
+            val line = lines[idx]
+            val lt = estimateTokens(line) + 1
+            if (tailTok + lt > bottomBudget && tailLines.isNotEmpty()) break
+            tailLines.add(0, line)
+            tailTok += lt
+        }
+
+        val skippedCount = (lines.size - headLines.size - tailLines.size).coerceAtLeast(0)
+        return if (skippedCount > 0) {
+            (headLines + listOf("...[$skippedCount lines omitted to stay within model context window]...") + tailLines).joinToString("\n")
+        } else {
+            lines.joinToString("\n")
+        }
+    }
+
+    data class FittedConversation(
+        val systemInstruction: String,
+        val historyMessages: List<Pair<String, String>>,
+        val userPrompt: String,
+        val estimatedInputTokens: Int,
+        val wasTrimmed: Boolean
+    )
+
+    fun fitToWindow(
+        systemInstruction: String,
+        historyMessages: List<Pair<String, String>>,
+        userPrompt: String,
+        maxTotalInputTokens: Int = SAFE_MAX_INPUT_TOKENS
+    ): FittedConversation {
+        var trimmed = false
+        val safeSystem = if (estimateTokens(systemInstruction) > 780) {
+            trimmed = true
+            compactTextToTokenLimit(systemInstruction, 780)
+        } else {
+            systemInstruction
+        }
+        val sysTokens = estimateTokens(safeSystem) + 24
+
+        val promptCap = (maxTotalInputTokens - sysTokens).coerceAtLeast(450)
+        val safeUserPrompt = if (estimateTokens(userPrompt) > promptCap) {
+            trimmed = true
+            compactTextToTokenLimit(userPrompt, promptCap)
+        } else {
+            userPrompt
+        }
+        val userTokens = estimateTokens(safeUserPrompt) + 16
+
+        var remaining = (maxTotalInputTokens - sysTokens - userTokens).coerceAtLeast(0)
+        val keptHistory = mutableListOf<Pair<String, String>>()
+        for (turn in historyMessages.asReversed()) {
+            val clean = turn.second.trim()
+            if (clean.isEmpty()) continue
+            val tTokens = estimateTokens(clean) + 12
+            if (tTokens <= remaining) {
+                keptHistory.add(0, turn.first to clean)
+                remaining -= tTokens
+            } else if (remaining >= 180 && keptHistory.isEmpty()) {
+                val compacted = compactTextToTokenLimit(clean, remaining - 12)
+                keptHistory.add(0, turn.first to compacted)
+                remaining = 0
+                trimmed = true
+                break
+            } else {
+                trimmed = true
+                break
+            }
+        }
+
+        val totalEst = sysTokens + userTokens + keptHistory.sumOf { estimateTokens(it.second) + 12 }
+        return FittedConversation(
+            systemInstruction = safeSystem,
+            historyMessages = keptHistory,
+            userPrompt = safeUserPrompt,
+            estimatedInputTokens = totalEst,
+            wasTrimmed = trimmed
+        )
+    }
+}
+

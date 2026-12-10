@@ -1,5 +1,6 @@
 package com.example.studio
 
+import com.example.ai.TokenBudget
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -21,8 +22,9 @@ data class ToolExecutionOutcome(
 
 /**
  * Intelligent context budgeting (replaces arbitrary 2,200-char / 4-file truncation).
- * Includes full file manifest + complete source files within budget, and directs the AI to use
- * `read_file` / `search_files` tools for any additional files.
+ * Includes full file manifest + complete source files when they fit within the model token budget,
+ * and falls back cleanly to exact-numbered focused error windows for very large single files so
+ * LiteRT-LM's 4096-token limit is never exceeded.
  */
 object StudioContextBuilder {
 
@@ -33,13 +35,17 @@ object StudioContextBuilder {
         deduplicatedErrors: List<DeduplicatedLogEntry>,
         validationReport: ValidationReport,
         history: PersistentDebugHistory?,
-        maxBudgetChars: Int
+        maxBudgetChars: Int,
+        maxTokenBudget: Int = TokenBudget.STUDIO_CONTEXT_TOKEN_BUDGET
     ): String {
         val totalChars = allFiles.values.sumOf { it.length }
         val errorFiles = deduplicatedErrors.mapNotNull { it.mappedFile.takeIf { f -> f.isNotBlank() } }.toSet() +
             validationReport.errors.map { it.fileName }.toSet()
 
-        return buildString {
+        val activeErrMsgs = (validationReport.errors.map { it.message } +
+            deduplicatedErrors.map { it.message }).toSet()
+
+        val headerSection = buildString {
             appendLine("=== PROJECT MANIFEST ($projectName | ${allFiles.size} files | $totalChars total chars) ===")
             allFiles.entries.forEach { (name, text) ->
                 val lineCount = text.count { it == '\n' } + 1
@@ -51,22 +57,29 @@ object StudioContextBuilder {
                 appendLine("- $name: $lineCount lines, ${text.length} chars$suffix")
             }
 
-            val unresolvedHistory = history?.errorHistory?.filter { !it.resolved }.orEmpty()
-            val recentAttempts = history?.repairAttempts?.takeLast(3).orEmpty()
+            // Compact persistent debug context (capped so repeated failed runs never bloat tokens)
+            val unresolvedHistory = history?.errorHistory
+                ?.filter { !it.resolved && it.message !in activeErrMsgs }
+                .orEmpty()
+                .takeLast(3)
+            val recentAttempts = history?.repairAttempts
+                ?.takeLast(2)
+                .orEmpty()
             if (unresolvedHistory.isNotEmpty() || recentAttempts.isNotEmpty()) {
                 appendLine()
                 appendLine("=== PERSISTENT DEBUG CONTEXT ===")
                 if (unresolvedHistory.isNotEmpty()) {
-                    appendLine("Previously recorded unresolved errors:")
-                    unresolvedHistory.takeLast(6).forEach { rec ->
+                    appendLine("Prior unresolved errors:")
+                    unresolvedHistory.forEach { rec ->
                         val loc = if (rec.mappedLine != null) "${rec.mappedFile}:${rec.mappedLine}" else rec.mappedFile
-                        appendLine("  * ($loc, seen ${rec.totalOccurrences}x) ${rec.message}")
+                        appendLine("  * ($loc, ${rec.totalOccurrences}x) ${rec.message.take(100)}")
                     }
                 }
                 if (recentAttempts.isNotEmpty()) {
-                    appendLine("Recent repair attempts (avoid repeating failed edits):")
+                    appendLine("Recent repair attempts (avoid repeating failing edits):")
                     recentAttempts.forEach { att ->
-                        appendLine("  * [${att.status.label}] Tools=${att.toolsExecuted.joinToString(",")} -> ${att.summary}")
+                        val tools = att.toolsExecuted.take(4).joinToString(",")
+                        appendLine("  * [${att.status.label}] $tools -> ${att.summary.take(110)}")
                     }
                 }
             }
@@ -74,44 +87,75 @@ object StudioContextBuilder {
             if (deduplicatedErrors.isNotEmpty() || !validationReport.isValid) {
                 appendLine()
                 appendLine("=== CURRENT ERRORS & DIAGNOSTICS ===")
-                validationReport.errors.take(10).forEach { err ->
+                validationReport.errors.take(8).forEach { err ->
                     val loc = if (err.line != null) "${err.fileName}:${err.line}" else err.fileName
                     appendLine("- [STATIC] $loc (${err.code}): ${err.message}")
                 }
-                deduplicatedErrors.filter { it.severity != ConsoleSeverity.LOG }.takeLast(12).forEach { log ->
+                deduplicatedErrors.filter { it.severity != ConsoleSeverity.LOG }.takeLast(8).forEach { log ->
                     val countNote = if (log.occurrenceCount > 1) " [repeated x${log.occurrenceCount}]" else ""
                     val loc = log.displayLocation.ifBlank { "runtime" }
                     appendLine("- [RUNTIME ${log.severity.name}] $loc$countNote: ${log.message}")
                 }
             }
+        }.trim()
 
-            appendLine()
-            appendLine("=== COMPLETE PROJECT FILES (BUDGET: $maxBudgetChars CHARS) ===")
-            // Priority order: files with errors -> active file -> index.html -> game.js -> style.css -> rest
-            val priorityOrder = allFiles.keys.sortedWith(
-                compareByDescending<String> { it in errorFiles }
-                    .thenByDescending { it == activeFileName }
-                    .thenByDescending { it == "index.html" }
-                    .thenByDescending { it == "game.js" || it == "main.py" }
-                    .thenBy { it }
-            )
+        val headerTokens = TokenBudget.estimateTokens(headerSection)
+        var remainingTokens = (maxTokenBudget - headerTokens).coerceAtLeast(520)
+        var remainingChars = (maxBudgetChars - headerSection.length).coerceAtLeast(1800)
 
-            var usedChars = 0
-            val omittedFiles = mutableListOf<String>()
-            for (name in priorityOrder) {
-                val content = allFiles[name].orEmpty()
-                val formatted = formatNumberedFile(name, content)
-                // Always include complete files rather than silently truncating mid-file!
-                if (usedChars == 0 || usedChars + formatted.length <= maxBudgetChars) {
-                    appendLine(formatted)
-                    usedChars += formatted.length
-                } else {
-                    omittedFiles.add("$name (${content.count { it == '\n' } + 1} lines, ${content.length} chars)")
+        val priorityOrder = allFiles.keys.sortedWith(
+            compareByDescending<String> { it in errorFiles }
+                .thenByDescending { it == activeFileName }
+                .thenByDescending { it == "index.html" }
+                .thenByDescending { it == "game.js" || it == "main.py" }
+                .thenBy { it }
+        )
+
+        val fileSections = mutableListOf<String>()
+        val omittedFiles = mutableListOf<String>()
+
+        for (name in priorityOrder) {
+            val content = allFiles[name].orEmpty()
+            val formattedFull = formatNumberedFile(name, content)
+            val fullTokens = TokenBudget.estimateTokens(formattedFull)
+
+            if (formattedFull.length <= remainingChars && fullTokens <= remainingTokens) {
+                fileSections.add(formattedFull)
+                remainingChars -= formattedFull.length
+                remainingTokens -= fullTokens
+            } else {
+                // Gather all exact error lines in this file so oversized single files (like 280+ line HTML)
+                // still provide exact error windows rather than blowing the 4096-token KV limit!
+                val errLines = buildSet {
+                    validationReport.errors.filter { it.fileName == name }.mapNotNull { it.line }.forEach(::add)
+                    deduplicatedErrors.filter { it.mappedFile == name }.mapNotNull { it.mappedLine }.forEach(::add)
                 }
+                if (remainingTokens >= 240 && (errLines.isNotEmpty() || fileSections.isEmpty())) {
+                    val focused = formatFocusedWindows(
+                        name = name,
+                        content = content,
+                        focusLines = errLines,
+                        maxTokens = remainingTokens.coerceAtLeast(360)
+                    )
+                    val focusedTok = TokenBudget.estimateTokens(focused)
+                    if (focusedTok <= remainingTokens || fileSections.isEmpty()) {
+                        fileSections.add(focused)
+                        remainingChars = (remainingChars - focused.length).coerceAtLeast(0)
+                        remainingTokens = (remainingTokens - focusedTok).coerceAtLeast(0)
+                        continue
+                    }
+                }
+                omittedFiles.add("$name (${content.count { it == '\n' } + 1} lines, ${content.length} chars)")
             }
+        }
 
+        return buildString {
+            appendLine(headerSection)
+            appendLine()
+            appendLine("=== PROJECT SOURCE CODE ===")
+            fileSections.forEach { appendLine(it) }
             if (omittedFiles.isNotEmpty()) {
-                appendLine("NOTE: To preserve exact syntax, these files were NOT truncated and can be inspected via tool calls `read_file` or `search_files`:")
+                appendLine("NOTE: Additional files not inlined above; inspect anytime with `read_file` or `search_files`:")
                 omittedFiles.forEach { appendLine("  - $it") }
             }
         }.trim()
@@ -129,6 +173,65 @@ object StudioContextBuilder {
             }
             appendLine("--- END FILE: $name ---")
         }
+    }
+
+    fun formatFocusedWindows(
+        name: String,
+        content: String,
+        focusLines: Set<Int>,
+        maxTokens: Int
+    ): String {
+        val allLines = content.lines()
+        if (allLines.isEmpty()) return formatNumberedFile(name, content)
+
+        val radii = if (focusLines.isEmpty()) {
+            listOf(18 to 14, 10 to 10)
+        } else {
+            listOf(18 to 14, 12 to 9, 7 to 5, 3 to 3)
+        }
+
+        var lastRendered = ""
+        for ((beforePad, afterPad) in radii) {
+            val headEnd = minOf(if (beforePad >= 12) 12 else 6, allLines.size)
+            val rawRanges = mutableListOf(1..headEnd)
+            if (focusLines.isEmpty()) {
+                val tailStart = (allLines.size - (beforePad + afterPad)).coerceAtLeast(1)
+                rawRanges.add(tailStart..allLines.size)
+            } else {
+                focusLines.sorted().forEach { ln ->
+                    val start = (ln - beforePad).coerceAtLeast(1)
+                    val end = (ln + afterPad).coerceAtMost(allLines.size)
+                    rawRanges.add(start..end)
+                }
+            }
+
+            val sorted = rawRanges.sortedBy { it.first }
+            val merged = mutableListOf<IntRange>()
+            for (r in sorted) {
+                if (merged.isEmpty() || r.first > merged.last().last + 3) {
+                    merged.add(r)
+                } else {
+                    val prev = merged.removeAt(merged.lastIndex)
+                    merged.add(prev.first..maxOf(prev.last, r.last))
+                }
+            }
+
+            lastRendered = buildString {
+                appendLine("--- FILE: $name (FOCUSED WINDOWS of ${allLines.size} lines; call read_file for other lines) ---")
+                for (range in merged) {
+                    appendLine("[lines ${range.first}..${range.last}]")
+                    for (ln in range) {
+                        appendLine("$ln: ${allLines[ln - 1]}")
+                    }
+                }
+                appendLine("--- END FOCUSED FILE: $name ---")
+            }
+            if (TokenBudget.estimateTokens(lastRendered) <= maxTokens) {
+                return lastRendered
+            }
+        }
+
+        return TokenBudget.compactTextToTokenLimit(lastRendered, maxTokens)
     }
 }
 

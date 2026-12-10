@@ -465,4 +465,151 @@ class StudioReliabilityTest {
             assertTrue(blocker.first().details.contains("No local .litertlm model", ignoreCase = true))
         }
     }
+
+    @Test
+    fun `large single file html game stays under 4096 token window with focused error lines and non cascading js errors`() {
+        // Reproduce Fruit Path Explorer scenario: ~300 line single-file index.html with ONE stray ')' at line 126
+        val sb = StringBuilder()
+        sb.appendLine("<!DOCTYPE html><html><head><title>Fruit Path Explorer</title></head><body><canvas id='game'></canvas><script>")
+        sb.appendLine("function runGame() {")
+        for (i in 3..125) {
+            sb.appendLine("  const step_$i = $i * 2; // grid setup line $i")
+        }
+        sb.appendLine("  const x = Math.max(0, 10)); // deliberate extra ')' at line 126")
+        for (i in 127..285) {
+            sb.appendLine("  if (step_10 > 0) { const y_$i = $i; }")
+        }
+        sb.appendLine("}")
+        sb.appendLine("runGame();")
+        sb.appendLine("</script></body></html>")
+        val bigHtml = sb.toString()
+
+        val files = mapOf("index.html" to bigHtml)
+        val validation = WebCodeValidator.validateProjectFiles(files)
+        assertFalse(validation.isValid)
+        // Must NOT cascade into fake errors at end of file; pinpoints line 126 cleanly!
+        assertEquals(1, validation.errors.size)
+        assertEquals(126, validation.errors.first().line)
+
+        // Build prompt context + fitToWindow with heavy prior history -> must fit strictly under 2650 tokens!
+        val bigHistory = com.example.studio.PersistentDebugHistory(
+            projectId = 1L,
+            repairAttempts = (1..7).map { idx ->
+                com.example.studio.RepairAttemptRecord(
+                    id = "r$idx",
+                    timestamp = 1000L + idx,
+                    prompt = "Fix errors",
+                    iterationCount = 1,
+                    toolsExecuted = listOf("patch_file"),
+                    preErrorSignatures = List(5) { "STATIC|index.html:126|JS_MISMATCHED_BRACKET" },
+                    postErrorSignatures = List(5) { "STATIC|index.html:126|JS_MISMATCHED_BRACKET" },
+                    status = RepairOutcomeStatus.BLOCKED_OR_FAILED,
+                    checkpointId = "cp$idx",
+                    summary = "Old long summary ".repeat(12)
+                )
+            }
+        )
+
+        val contextPrompt = StudioContextBuilder.buildPromptContext(
+            projectName = "Fruit Path Explorer",
+            activeFileName = "index.html",
+            allFiles = files,
+            deduplicatedErrors = emptyList(),
+            validationReport = validation,
+            history = bigHistory,
+            maxBudgetChars = 6000
+        )
+        assertTrue("Expected focused window around line 126", contextPrompt.contains("126:"))
+
+        val fitted = com.example.ai.TokenBudget.fitToWindow(
+            systemInstruction = "System coding instructions",
+            historyMessages = emptyList(),
+            userPrompt = contextPrompt
+        )
+        assertTrue(
+            "Estimated input tokens (${fitted.estimatedInputTokens}) must stay strictly below 4096 model limit",
+            fitted.estimatedInputTokens <= com.example.ai.TokenBudget.SAFE_MAX_INPUT_TOKENS
+        )
+    }
+
+    @Test
+    fun `create and verify html5 game auto repairs generated syntax mistake before finishing`() = runTest {
+        val proj = workspace.createProject(
+            name = "Fruit Path Test",
+            description = "Build test",
+            template = com.example.studio.ProjectTemplate.BLANK
+        )
+
+        var callCount = 0
+        val client = object : StudioInferenceClient {
+            override fun isReady() = true
+            override fun activeModelLabel() = "Game-Builder-Verifier"
+            override suspend fun generate(
+                systemInstruction: String,
+                historyTurns: List<Pair<String, String>>,
+                userPrompt: String,
+                useCodingPreset: Boolean,
+                onChunk: suspend (String) -> Unit
+            ): GenerationResult {
+                callCount++
+                assertTrue("Coding preset must be enabled for HTML5 game building", useCodingPreset)
+                val out = if (callCount == 1) {
+                    // Initial generation produces 3 files, with one accidental extra ')' in game.js!
+                    """
+                    index.html:
+                    ```html
+                    <!DOCTYPE html><html><head><title>Fruit Path</title><link rel="stylesheet" href="style.css"></head><body><canvas id="game"></canvas><script src="game.js"></script></body></html>
+                    ```
+                    style.css:
+                    ```css
+                    body { margin: 0; background: #111; } #game { width: 100vw; height: 100vh; display: block; }
+                    ```
+                    game.js:
+                    ```javascript
+                    const c = document.getElementById('game');
+                    const ctx = c.getContext('2d');
+                    function draw() {
+                      ctx.fillRect(0, 0, Math.max(10, 20)));
+                    }
+                    draw();
+                    ```
+                    """.trimIndent()
+                } else {
+                    // Auto-repair pass fixes the extra ')' via targeted patch_file
+                    """```tool_call
+                    {"tool":"patch_file","args":{"name":"game.js","search":"ctx.fillRect(0, 0, Math.max(10, 20)));","replace":"ctx.fillRect(0, 0, Math.max(10, 20));"}}
+                    ```""".trimIndent()
+                }
+                return GenerationResult(text = out, ttftMs = 8L, tokensPerSec = 45f)
+            }
+        }
+
+        val orchestrator = StudioRepairOrchestrator(workspace, client)
+        val report = orchestrator.runCreateAndVerifyGame(
+            project = proj,
+            gameIdeaPrompt = "Build Fruit Path Explorer",
+            targetPlatformLabel = "HTML5 Procedural + Touch",
+            extraMemoryBlock = "",
+            maxContextChars = 6000,
+            useCodingPreset = true,
+            previewVerifier = { p, _ ->
+                val js = workspace.readFile(p, "game.js")
+                val v = WebCodeValidator.validateProjectFiles(workspace.readAllProjectFiles(p))
+                PreviewVerificationResult(
+                    readyState = "complete",
+                    domNodeCount = 3,
+                    canvasCount = 1,
+                    nonZeroCanvasCount = 1,
+                    frameTickOk = true,
+                    passed = v.isValid && !js.contains("20)))")
+                )
+            },
+            onProgress = {}
+        )
+
+        assertEquals(RepairOutcomeStatus.VERIFIED_FIXED, report.outcomeStatus)
+        assertTrue(report.validationReport.isValid)
+        assertTrue(workspace.readFile(proj, "game.js").contains("Math.max(10, 20));"))
+        workspace.deleteProject(proj)
+    }
 }

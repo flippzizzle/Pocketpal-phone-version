@@ -112,6 +112,7 @@ fun StudioScreen(
 
     var showProjectPicker by remember { mutableStateOf(false) }
     var showNewProjectDialog by remember { mutableStateOf(false) }
+    var showBuildGameDialog by remember { mutableStateOf(false) }
     var showNewFileDialog by remember { mutableStateOf(false) }
     var showExportMenu by remember { mutableStateOf(false) }
     var showHistoryDialog by remember { mutableStateOf(false) }
@@ -182,10 +183,17 @@ fun StudioScreen(
                             }
                             HorizontalDivider()
                             DropdownMenuItem(
-                                text = { Text("+ New Project") },
+                                text = { Text("+ New Template Project") },
                                 onClick = {
                                     showProjectPicker = false
                                     showNewProjectDialog = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("+ Build New Game with AI") },
+                                onClick = {
+                                    showProjectPicker = false
+                                    showBuildGameDialog = true
                                 }
                             )
                         }
@@ -348,6 +356,7 @@ fun StudioScreen(
                         onFilterChanged = { viewModel.setSeverityFilter(it) },
                         onClearLogs = { viewModel.clearDebugLogs() },
                         onExportLogTxt = { exportErrorLogLauncher.launch("${projectBaseName}_error_log.txt") },
+                        onOpenBuildGame = { showBuildGameDialog = true },
                         onOpenHistory = { showHistoryDialog = true },
                         onOpenSelfTest = { showSelfTestDialog = true },
                         onPromptChanged = { viewModel.updateAiPrompt(it) },
@@ -551,6 +560,66 @@ fun StudioScreen(
                 if (!uiState.isRunningSelfTest) {
                     TextButton(onClick = { showSelfTestDialog = false }) { Text("Close") }
                 }
+            }
+        )
+    }
+
+    if (showBuildGameDialog) {
+        var gameTitle by remember { mutableStateOf("") }
+        var gameIdea by remember { mutableStateOf("") }
+        var selectedPlatform by remember { mutableStateOf(uiState.targetPlatform) }
+        AlertDialog(
+            onDismissRequest = { showBuildGameDialog = false },
+            title = { Text("Build & Verify HTML5 Game") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        "PocketPal generates clean HTML/CSS/JS files using the Coding Preset, tests them in Preview, and automatically fixes any syntax/runtime errors.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    OutlinedTextField(
+                        value = gameTitle,
+                        onValueChange = { gameTitle = it },
+                        label = { Text("Game Name") },
+                        placeholder = { Text("e.g. Fruit Path Explorer") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("build_game_name_input")
+                    )
+                    OutlinedTextField(
+                        value = gameIdea,
+                        onValueChange = { gameIdea = it },
+                        label = { Text("What should happen in the game?") },
+                        placeholder = { Text("Collect fruit in a procedural maze with touch + D-pad controls, score & restart") },
+                        minLines = 3,
+                        maxLines = 5,
+                        modifier = Modifier.fillMaxWidth().testTag("build_game_idea_input")
+                    )
+                    Text("Target Platform:", style = MaterialTheme.typography.labelLarge)
+                    StudioTargetPlatform.entries.forEach { plat ->
+                        FilterChip(
+                            selected = selectedPlatform == plat,
+                            onClick = { selectedPlatform = plat },
+                            label = { Text(plat.label) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val idea = gameIdea.trim().ifEmpty { "Playable procedural arcade game called ${gameTitle.ifBlank { "Arcade Runner" }}" }
+                        showBuildGameDialog = false
+                        viewModel.runBuildNewGameWithAi(gameTitle, idea, selectedPlatform)
+                    },
+                    modifier = Modifier.testTag("build_game_confirm_button")
+                ) { Text("Build & Verify") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBuildGameDialog = false }) { Text("Cancel") }
             }
         )
     }
@@ -956,6 +1025,7 @@ private fun DebugAndAiPane(
     onFilterChanged: (ConsoleSeverity?) -> Unit,
     onClearLogs: () -> Unit,
     onExportLogTxt: () -> Unit,
+    onOpenBuildGame: () -> Unit,
     onOpenHistory: () -> Unit,
     onOpenSelfTest: () -> Unit,
     onPromptChanged: (String) -> Unit,
@@ -1089,34 +1159,56 @@ private fun DebugAndAiPane(
             }
         }
 
-        // Autonomous Repair & Tool Buttons
-        Row(
+        // Autonomous Repair, Build Game & Diagnostic Buttons (scrollable row prevents clipping on narrow screens)
+        LazyRow(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Button(
-                onClick = onAutoFix,
-                enabled = !uiState.isAiGenerating,
-                modifier = Modifier.weight(1.2f).testTag("ai_fix_errors_button")
-            ) {
-                Icon(Icons.Default.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Auto-Fix & Verify", maxLines = 1)
+            item {
+                Button(
+                    onClick = onAutoFix,
+                    enabled = !uiState.isAiGenerating,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier.testTag("ai_fix_errors_button")
+                ) {
+                    Icon(Icons.Default.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Auto-Fix & Verify", maxLines = 1)
+                }
             }
-            OutlinedButton(
-                onClick = onOpenSelfTest,
-                enabled = !uiState.isAiGenerating,
-                modifier = Modifier.weight(1f).testTag("open_gemma_selftest_button")
-            ) {
-                Icon(Icons.Default.Science, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Self-Test", maxLines = 1)
+            item {
+                OutlinedButton(
+                    onClick = onOpenBuildGame,
+                    enabled = !uiState.isAiGenerating,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier.testTag("open_build_game_button")
+                ) {
+                    Icon(Icons.Default.SportsEsports, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Build Game", maxLines = 1)
+                }
             }
-            OutlinedButton(
-                onClick = onOpenHistory,
-                modifier = Modifier.weight(0.9f)
-            ) {
-                Text("History", maxLines = 1)
+            item {
+                OutlinedButton(
+                    onClick = onOpenSelfTest,
+                    enabled = !uiState.isAiGenerating,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier.testTag("open_gemma_selftest_button")
+                ) {
+                    Icon(Icons.Default.Science, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Self-Test", maxLines = 1)
+                }
+            }
+            item {
+                OutlinedButton(
+                    onClick = onOpenHistory,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
+                ) {
+                    Icon(Icons.Default.History, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("History", maxLines = 1)
+                }
             }
         }
 
@@ -1180,7 +1272,7 @@ private fun DebugAndAiPane(
             OutlinedTextField(
                 value = uiState.aiPrompt,
                 onValueChange = onPromptChanged,
-                placeholder = { Text("Ask PocketPal to modify ${uiState.activeFileName}...") },
+                placeholder = { Text("Build a game or modify ${uiState.activeFileName}...") },
                 singleLine = true,
                 modifier = Modifier.weight(1f).testTag("studio_ai_prompt_input")
             )

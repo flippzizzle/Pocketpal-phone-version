@@ -231,11 +231,21 @@ class LocalInferenceEngine(private val context: Context) {
             }
 
             try {
-                // Recreate conversation cleanly with budgeted system instruction + recent history
+                // Recreate conversation cleanly with token-budgeted system instruction + recent history
                 conversation?.close()
                 conversation = null
 
-                val initialHistory = historyMessages.mapNotNull { (role, text) ->
+                val fitted = TokenBudget.fitToWindow(
+                    systemInstruction = systemInstruction,
+                    historyMessages = historyMessages,
+                    userPrompt = userPrompt,
+                    maxTotalInputTokens = TokenBudget.SAFE_MAX_INPUT_TOKENS
+                )
+                if (fitted.wasTrimmed) {
+                    appendLog("Compacted prompt to ~${fitted.estimatedInputTokens} input tokens to stay safely within 4096 KV limit.")
+                }
+
+                val initialHistory = fitted.historyMessages.mapNotNull { (role, text) ->
                     val trimmed = text.trim()
                     if (trimmed.isEmpty()) null
                     else if (role == "user") Message.user(trimmed)
@@ -243,7 +253,7 @@ class LocalInferenceEngine(private val context: Context) {
                 }
 
                 val convConfig = ConversationConfig(
-                    systemInstruction = Contents.of(systemInstruction),
+                    systemInstruction = Contents.of(fitted.systemInstruction),
                     initialMessages = initialHistory,
                     samplerConfig = SamplerConfig(
                         topK = effectiveTopK,
@@ -254,10 +264,10 @@ class LocalInferenceEngine(private val context: Context) {
 
                 val activeConv = activeEngine.createConversation(convConfig)
                 conversation = activeConv
-                activeSystemInstruction = systemInstruction
+                activeSystemInstruction = fitted.systemInstruction
 
                 try {
-                    activeConv.sendMessageAsync(userPrompt).collect { chunk ->
+                    activeConv.sendMessageAsync(fitted.userPrompt).collect { chunk ->
                         val piece = chunk.toString()
                         if (piece.isNotEmpty()) {
                             if (firstTokenMs == 0L) {

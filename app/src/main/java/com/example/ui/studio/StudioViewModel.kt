@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.PocketPalApplication
 import com.example.ai.EnginePhase
+import com.example.ai.TokenBudget
 import com.example.data.db.CodingProjectEntity
 import com.example.data.prefs.AppSettings
 import com.example.studio.AutonomousRepairReport
@@ -476,11 +477,17 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                     },
                     files = bundle.files
                 )
+                val allContents = workspace.readAllProjectFiles(created)
+                val validation = WebCodeValidator.validateProjectFiles(allContents)
                 openProject(created)
                 _uiState.update {
                     it.copy(
-                        activePane = StudioPane.PREVIEW,
-                        statusMessage = "Created '${created.name}' (${bundle.files.keys.joinToString(", ")})!"
+                        activePane = if (validation.isValid) StudioPane.PREVIEW else StudioPane.AI_DEBUG,
+                        statusMessage = if (validation.isValid) {
+                            "Created '${created.name}' (${bundle.files.keys.joinToString(", ")})!"
+                        } else {
+                            "Created '${created.name}' with ${validation.errors.size} syntax error(s) — tap Auto-Fix to repair."
+                        }
                     )
                 }
             } else {
@@ -601,6 +608,120 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
     }
 
     /**
+     * Generates a brand-new verified HTML5 / Anbernic game project from a natural-language idea,
+     * validates syntax, runs Preview smoke tests, and auto-repairs any glitches cleanly.
+     */
+    fun runBuildNewGameWithAi(projectName: String, gameIdea: String, targetPlatform: StudioTargetPlatform? = null) {
+        val idea = gameIdea.trim()
+        if (idea.isEmpty() || _uiState.value.isAiGenerating) return
+        val chosenPlatform = targetPlatform ?: _uiState.value.targetPlatform
+        val cleanName = projectName.trim().ifEmpty {
+            idea.split(Regex("\\s+")).take(3).joinToString(" ").replace(Regex("[^a-zA-Z0-9 _-]"), "").trim().ifEmpty { "AI Game" }
+        }
+
+        activeRepairJob?.cancel()
+        activeRepairJob = viewModelScope.launch {
+            if (!ensureLocalModelReady()) return@launch
+
+            val starterProject = workspace.createProject(
+                name = cleanName,
+                description = idea.take(120),
+                template = when (chosenPlatform) {
+                    StudioTargetPlatform.RG35XXSP_NATIVE -> ProjectTemplate.RG35XXSP_NATIVE_PYGAME
+                    StudioTargetPlatform.RG35XXSP_HTML5 -> ProjectTemplate.RG35XXSP_PROCEDURAL_HTML
+                    StudioTargetPlatform.HTML5_TOUCH -> ProjectTemplate.BLANK
+                }
+            )
+            openProject(starterProject)
+
+            val settings = app.settingsStore.settingsFlow.first()
+            val retrieved = app.memoryRetriever.retrieveForQuery(
+                query = "html5 game development $idea",
+                maxResults = 3,
+                maxCharsBudget = 600
+            )
+
+            _uiState.update {
+                it.copy(
+                    isAiGenerating = true,
+                    targetPlatform = chosenPlatform,
+                    aiReply = "",
+                    aiExtractedCode = null,
+                    aiExtractedBundle = null,
+                    lastRepairReport = null,
+                    repairProgress = RepairProgressUpdate(1, 3, "Building & verifying '$cleanName'..."),
+                    activePane = StudioPane.AI_DEBUG
+                )
+            }
+
+            try {
+                val orchestrator = StudioRepairOrchestrator(
+                    workspace = workspace,
+                    inferenceClient = LocalEngineStudioInferenceClient(app.inferenceEngine, app.settingsStore)
+                )
+                val report = orchestrator.runCreateAndVerifyGame(
+                    project = starterProject,
+                    gameIdeaPrompt = idea,
+                    targetPlatformLabel = chosenPlatform.label,
+                    extraMemoryBlock = retrieved.formattedBlock,
+                    maxContextChars = settings.maxContextChars,
+                    useCodingPreset = settings.codingPresetEnabled,
+                    previewVerifier = { proj, previewBundle ->
+                        runWebViewVerificationForBundle(proj, previewBundle)
+                    },
+                    onProgress = { progress ->
+                        _uiState.update {
+                            it.copy(
+                                repairProgress = progress,
+                                aiReply = progress.streamingText.ifBlank { it.aiReply }
+                            )
+                        }
+                    }
+                )
+
+                val files = workspace.listProjectFiles(starterProject)
+                val activeName = files.firstOrNull { it.name == "game.js" }?.name
+                    ?: files.firstOrNull { it.name == "main.py" }?.name
+                    ?: files.firstOrNull()?.name ?: "index.html"
+                val editorContent = workspace.readFile(starterProject, activeName)
+                val checkpoints = workspace.listCheckpoints(starterProject)
+                val history = workspace.loadDebugHistory(starterProject)
+                val bundle = workspace.buildPreviewHtmlWithSourceMap(starterProject)
+
+                _uiState.update {
+                    it.copy(
+                        isAiGenerating = false,
+                        files = files,
+                        activeFileName = activeName,
+                        editorText = editorContent,
+                        hasUnsavedChanges = false,
+                        previewHtml = bundle.html,
+                        previewLineMappings = bundle.lineMappings,
+                        previewNonce = it.previewNonce + 1,
+                        validationReport = report.validationReport,
+                        lastVerification = report.verificationResult ?: it.lastVerification,
+                        checkpoints = checkpoints,
+                        debugHistory = history,
+                        repairProgress = null,
+                        lastRepairReport = report,
+                        aiReply = report.finalModelOutput.ifBlank { report.summary },
+                        activePane = if (report.outcomeStatus == RepairOutcomeStatus.VERIFIED_FIXED) StudioPane.PREVIEW else StudioPane.AI_DEBUG,
+                        statusMessage = "${report.outcomeStatus.label}: ${report.summary}"
+                    )
+                }
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        isAiGenerating = false,
+                        repairProgress = null,
+                        statusMessage = "AI game build cancelled."
+                    )
+                }
+            }
+        }
+    }
+
+    /**
      * Standard conversational coding/explain query (untruncated context, optional extracted code apply
      * guarded by filename/syntax validation and checkpointing).
      */
@@ -609,10 +730,18 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
         val task = (customTask ?: _uiState.value.aiPrompt).trim()
         if (task.isEmpty() || _uiState.value.isAiGenerating) return
 
-        // If the task asks to fix bugs/errors, route through the full autonomous repair & verify loop!
+        // Route bug-fix requests through full autonomous repair & verify loop;
+        // route new game creation requests through the dedicated verified HTML5 game builder!
         val lower = task.lowercase()
         if (lower.contains("fix") || lower.contains("bug") || lower.contains("error") || lower.contains("repair")) {
             runAutonomousAiFix(task)
+            return
+        }
+        val isCreateGamePrompt = (lower.contains("create ") || lower.contains("build ") || lower.contains("make ") ||
+            lower.contains("generate ") || lower.contains("new game")) &&
+            (lower.contains("game") || lower.contains("html") || lower.contains("arcade") || lower.contains("rpg") || lower.contains("puzzle"))
+        if (isCreateGamePrompt) {
+            runBuildNewGameWithAi(projectName = "", gameIdea = task)
             return
         }
 
@@ -658,7 +787,8 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                 deduplicatedErrors = consoleDeduplicator.snapshot(),
                 validationReport = validation,
                 history = history,
-                maxBudgetChars = settings.maxContextChars
+                maxBudgetChars = settings.maxContextChars,
+                maxTokenBudget = TokenBudget.STUDIO_CONTEXT_TOKEN_BUDGET
             )
             val fullPrompt = "Project: ${project.name} | Active file: ${_uiState.value.activeFileName}\nTask: $task\n\n$fullContext"
 

@@ -465,17 +465,37 @@ object WebCodeValidator {
                     }
                     if (stack.isEmpty()) {
                         issues.add(ValidationIssue(fileName, line, ValidationSeverity.ERROR, "JS_UNEXPECTED_CLOSE", "Unexpected closing '$c' in JavaScript."))
-                    } else {
+                    } else if (stack.last().ch == expected) {
                         val top = stack.removeLast()
-                        if (top.ch != expected) {
+                        if (c == '}' && top.isTemplateExpr) {
+                            inTemplateText = true
+                        }
+                    } else {
+                        // Look at most 2 frames down in case an inner delimiter was left unclosed;
+                        // otherwise treat this as a stray unexpected closer so it doesn't corrupt the brace stack!
+                        val matchIdx = stack.indexOfLast { it.ch == expected }
+                        if (matchIdx >= 0 && (stack.size - 1 - matchIdx) <= 2) {
+                            while (stack.size - 1 > matchIdx) {
+                                val unclosed = stack.removeLast()
+                                issues.add(
+                                    ValidationIssue(
+                                        fileName, unclosed.line, ValidationSeverity.ERROR, "JS_UNCLOSED_BRACKET",
+                                        "Unclosed '${unclosed.ch}' opened at line ${unclosed.line} before '$c' on line $line."
+                                    )
+                                )
+                            }
+                            val matched = stack.removeLast()
+                            if (c == '}' && matched.isTemplateExpr) {
+                                inTemplateText = true
+                            }
+                        } else {
+                            val top = stack.last()
                             issues.add(
                                 ValidationIssue(
                                     fileName, line, ValidationSeverity.ERROR, "JS_MISMATCHED_BRACKET",
-                                    "Mismatched '$c' (expected closing pair for '${top.ch}' opened on line ${top.line})."
+                                    "Unexpected '$c' inside '${top.ch}' opened on line ${top.line}."
                                 )
                             )
-                        } else if (c == '}' && top.isTemplateExpr) {
-                            inTemplateText = true
                         }
                     }
                     prevNonSpace = c
