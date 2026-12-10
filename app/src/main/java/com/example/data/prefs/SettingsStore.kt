@@ -72,7 +72,11 @@ data class AppSettings(
     val safeSearchEnabled: Boolean = true,
     val parentalPinHash: String = "",
     val themeMode: ThemeMode = ThemeMode.DARK,
-    val includeSensitiveLogs: Boolean = false
+    val includeSensitiveLogs: Boolean = false,
+    val codingPresetEnabled: Boolean = true,
+    val codingTemperature: Float = 0.15f,
+    val codingTopK: Int = 20,
+    val codingTopP: Float = 0.85f
 ) {
     val hasParentalPin: Boolean get() = parentalPinHash.isNotEmpty()
 }
@@ -95,6 +99,10 @@ class SettingsStore(private val context: Context) {
         val PARENTAL_PIN_HASH = stringPreferencesKey("parental_pin_hash")
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val INCLUDE_SENSITIVE_LOGS = booleanPreferencesKey("include_sensitive_logs")
+        val CODING_PRESET_ENABLED = booleanPreferencesKey("coding_preset_enabled")
+        val CODING_TEMPERATURE = floatPreferencesKey("coding_temperature")
+        val CODING_TOP_K = intPreferencesKey("coding_top_k")
+        val CODING_TOP_P = floatPreferencesKey("coding_top_p")
     }
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
@@ -113,7 +121,11 @@ class SettingsStore(private val context: Context) {
             safeSearchEnabled = prefs[Keys.SAFE_SEARCH] ?: true,
             parentalPinHash = prefs[Keys.PARENTAL_PIN_HASH] ?: "",
             themeMode = enumValueOrDefault(prefs[Keys.THEME_MODE], ThemeMode.DARK),
-            includeSensitiveLogs = prefs[Keys.INCLUDE_SENSITIVE_LOGS] ?: false
+            includeSensitiveLogs = prefs[Keys.INCLUDE_SENSITIVE_LOGS] ?: false,
+            codingPresetEnabled = prefs[Keys.CODING_PRESET_ENABLED] ?: true,
+            codingTemperature = prefs[Keys.CODING_TEMPERATURE] ?: 0.15f,
+            codingTopK = prefs[Keys.CODING_TOP_K] ?: 20,
+            codingTopP = prefs[Keys.CODING_TOP_P] ?: 0.85f
         )
     }
 
@@ -142,6 +154,15 @@ class SettingsStore(private val context: Context) {
             it[Keys.TOP_K] = topK.coerceIn(1, 100)
             it[Keys.TOP_P] = topP.coerceIn(0.1f, 1.0f)
             it[Keys.MAX_CONTEXT_CHARS] = maxContextChars.coerceIn(1500, 16000)
+        }
+    }
+
+    suspend fun updateCodingPreset(enabled: Boolean, temperature: Float, topK: Int, topP: Float) {
+        context.dataStore.edit {
+            it[Keys.CODING_PRESET_ENABLED] = enabled
+            it[Keys.CODING_TEMPERATURE] = temperature.coerceIn(0.02f, 0.6f)
+            it[Keys.CODING_TOP_K] = topK.coerceIn(1, 60)
+            it[Keys.CODING_TOP_P] = topP.coerceIn(0.1f, 1.0f)
         }
     }
 

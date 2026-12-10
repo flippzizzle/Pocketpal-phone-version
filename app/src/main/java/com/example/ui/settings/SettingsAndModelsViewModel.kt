@@ -131,6 +131,10 @@ class SettingsAndModelsViewModel(private val app: PocketPalApplication) : ViewMo
         viewModelScope.launch { app.settingsStore.updateSampler(temp, topK, topP, maxCtx) }
     }
 
+    fun updateCodingPreset(enabled: Boolean, temp: Float, topK: Int, topP: Float) {
+        viewModelScope.launch { app.settingsStore.updateCodingPreset(enabled, temp, topK, topP) }
+    }
+
     fun updateLearningMode(mode: LearningMode) {
         viewModelScope.launch { app.settingsStore.updateLearningMode(mode) }
     }

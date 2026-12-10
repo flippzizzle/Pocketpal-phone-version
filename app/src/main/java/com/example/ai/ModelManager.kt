@@ -117,6 +117,12 @@ class ModelManager(
     }
 
     fun refreshInstalledModels() {
+        // Clean up orphaned interrupted .importing temp files (> 5 min old or on startup)
+        modelsDir.listFiles { file ->
+            file.isFile && file.name.endsWith(".importing") &&
+                (System.currentTimeMillis() - file.lastModified() > 300_000L || !_downloadState.value.isImporting)
+        }?.forEach { it.delete() }
+
         val files = modelsDir.listFiles { file ->
             file.isFile && file.name.endsWith(".litertlm", ignoreCase = true) && file.length() > 0L
         }?.sortedByDescending { it.lastModified() } ?: emptyList()
@@ -151,8 +157,10 @@ class ModelManager(
     }
 
     suspend fun importModelFromUri(uri: Uri): Result<InstalledModelInfo> = withContext(Dispatchers.IO) {
+        val tempHolder = mutableListOf<File>()
         try {
-            val fileName = queryDisplayName(uri) ?: "imported_model_${System.currentTimeMillis()}.litertlm"
+            val rawName = queryDisplayName(uri) ?: "imported_model_${System.currentTimeMillis()}.litertlm"
+            val fileName = rawName.substringAfterLast('/').substringAfterLast('\\').replace("..", "_")
             if (!fileName.endsWith(".litertlm", ignoreCase = true)) {
                 return@withContext Result.failure(
                     IllegalArgumentException("Unsupported model file '$fileName'. Please select a .litertlm bundle.")
@@ -177,6 +185,7 @@ class ModelManager(
 
             val destFile = File(modelsDir, fileName)
             val tempFile = File(modelsDir, "$fileName.importing")
+            tempHolder.add(tempFile)
             context.contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(tempFile).use { output ->
                     val buffer = ByteArray(1024 * 1024)
@@ -199,7 +208,12 @@ class ModelManager(
             }
 
             if (destFile.exists()) destFile.delete()
-            if (!tempFile.renameTo(destFile)) {
+            val moved = tempFile.renameTo(destFile) || runCatching {
+                tempFile.copyTo(destFile, overwrite = true)
+                tempFile.delete()
+                true
+            }.getOrDefault(false)
+            if (!moved) {
                 tempFile.delete()
                 return@withContext Result.failure(IllegalStateException("Failed to finalize model file in storage."))
             }
@@ -209,9 +223,11 @@ class ModelManager(
             val info = _installedModels.value.first { it.fileName == fileName }
             Result.success(info)
         } catch (e: CancellationException) {
+            tempHolder.forEach { it.delete() }
             _downloadState.value = ModelDownloadState(error = "Import cancelled.")
             throw e
         } catch (e: Exception) {
+            tempHolder.forEach { it.delete() }
             _downloadState.value = ModelDownloadState(error = e.message ?: "Import failed.")
             Result.failure(e)
         }

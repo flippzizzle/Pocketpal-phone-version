@@ -6,6 +6,7 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -14,13 +15,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -36,15 +37,21 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.Science
+import androidx.compose.material.icons.filled.SportsEsports
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Undo
 import androidx.compose.material3.AlertDialog
@@ -58,6 +65,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -72,9 +80,12 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -83,12 +94,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.studio.ConsoleSeverity
 import com.example.studio.ProjectTemplate
+import com.example.studio.RepairOutcomeStatus
 import com.example.ui.theme.JetBrainsMonoFontFamily
-
-import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.material.icons.filled.Archive
-import androidx.compose.material.icons.filled.SportsEsports
+import java.io.ByteArrayInputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun StudioScreen(
@@ -101,6 +114,8 @@ fun StudioScreen(
     var showNewProjectDialog by remember { mutableStateOf(false) }
     var showNewFileDialog by remember { mutableStateOf(false) }
     var showExportMenu by remember { mutableStateOf(false) }
+    var showHistoryDialog by remember { mutableStateOf(false) }
+    var showSelfTestDialog by remember { mutableStateOf(false) }
 
     val exportHtmlLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("text/html")
@@ -114,9 +129,18 @@ fun StudioScreen(
         if (uri != null) viewModel.exportProjectZipToUri(uri)
     }
 
-    val errorCount = remember(uiState.debugLogs) {
-        uiState.debugLogs.count { it.severity == ConsoleSeverity.ERROR }
+    val exportErrorLogLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri != null) viewModel.exportErrorLogTextToUri(uri)
     }
+
+    val errorCount = remember(uiState.debugLogs, uiState.validationReport) {
+        uiState.debugLogs.count { it.severity == ConsoleSeverity.ERROR } +
+            (uiState.validationReport?.errors?.size ?: 0)
+    }
+
+    val projectBaseName = (uiState.selectedProject?.name ?: "game").replace(Regex("[^a-zA-Z0-9_-]"), "_")
 
     Column(
         modifier = Modifier
@@ -170,6 +194,13 @@ fun StudioScreen(
                     Spacer(Modifier.weight(1f))
 
                     IconButton(
+                        onClick = { showHistoryDialog = true },
+                        modifier = Modifier.testTag("checkpoints_history_button")
+                    ) {
+                        Icon(Icons.Default.History, contentDescription = "Checkpoints & Repair History")
+                    }
+
+                    IconButton(
                         onClick = { viewModel.saveCurrentFileAndRefreshPreview(switchToPreview = false) },
                         modifier = Modifier.testTag("save_file_button")
                     ) {
@@ -191,23 +222,30 @@ fun StudioScreen(
                             expanded = showExportMenu,
                             onDismissRequest = { showExportMenu = false }
                         ) {
-                            val baseName = (uiState.selectedProject?.name ?: "game").replace(Regex("[^a-zA-Z0-9_-]"), "_")
                             if (uiState.targetPlatform != StudioTargetPlatform.RG35XXSP_NATIVE) {
                                 DropdownMenuItem(
                                     text = { Text("Export Self-Contained .HTML") },
                                     leadingIcon = { Icon(Icons.Default.Download, contentDescription = null) },
                                     onClick = {
                                         showExportMenu = false
-                                        exportHtmlLauncher.launch("$baseName.html")
+                                        exportHtmlLauncher.launch("$projectBaseName.html")
                                     }
                                 )
                             }
                             DropdownMenuItem(
-                                text = { Text("Export .ZIP Bundle (RG35XXSP Ready)") },
+                                text = { Text("Export .ZIP Bundle (Source + Logs)") },
                                 leadingIcon = { Icon(Icons.Default.Archive, contentDescription = null) },
                                 onClick = {
                                     showExportMenu = false
-                                    exportZipLauncher.launch("$baseName.zip")
+                                    exportZipLauncher.launch("$projectBaseName.zip")
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Download error_log.txt") },
+                                leadingIcon = { Icon(Icons.Default.Description, contentDescription = null) },
+                                onClick = {
+                                    showExportMenu = false
+                                    exportErrorLogLauncher.launch("${projectBaseName}_error_log.txt")
                                 }
                             )
                         }
@@ -223,7 +261,6 @@ fun StudioScreen(
 
                 Spacer(Modifier.height(6.dp))
 
-                // Mode Switcher: Code | Play Preview | Debug & AI
                 SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                     SegmentedButton(
                         selected = uiState.activePane == StudioPane.CODE,
@@ -266,43 +303,65 @@ fun StudioScreen(
             }
         }
 
-        // Pane Content
-        when (uiState.activePane) {
-            StudioPane.CODE -> {
-                CodeEditorPane(
-                    uiState = uiState,
-                    onSelectFile = { viewModel.selectFile(it) },
-                    onAddFile = { showNewFileDialog = true },
-                    onDeleteFile = { viewModel.deleteFile(it) },
-                    onTextChanged = { viewModel.onEditorTextChanged(it) },
-                    onRunPreview = { viewModel.reloadPreview() },
-                    onUndo = { viewModel.undoLastAiApply() }
-                )
-            }
-            StudioPane.PREVIEW -> {
+        // Keep LivePreviewPane mounted at full viewport dimensions so autonomous repair & self-test
+        // can execute real WebView smoke checks without tab-switching flicker.
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .alpha(if (uiState.activePane == StudioPane.PREVIEW) 1f else 0f)
+            ) {
                 LivePreviewPane(
                     html = uiState.previewHtml,
                     reloadNonce = uiState.previewNonce,
                     errorCount = errorCount,
+                    lastVerification = uiState.lastVerification,
                     targetPlatform = uiState.targetPlatform,
                     rg35xxspPadEnabled = uiState.rg35xxspPadEnabled,
                     onTogglePad = { viewModel.toggleRg35xxspPad() },
                     onReload = { viewModel.reloadPreview() },
                     onOpenDebug = { viewModel.setActivePane(StudioPane.AI_DEBUG) },
-                    onConsoleLog = { sev, msg, src -> viewModel.appendDebugLog(sev, msg, src) }
+                    onConsoleLog = { sev, msg, src, line -> viewModel.appendDebugLog(sev, msg, src, line) },
+                    onSmokeTestCompleted = { nonce, json -> viewModel.onPreviewSmokeTestCompleted(nonce, json) }
                 )
             }
-            StudioPane.AI_DEBUG -> {
-                DebugAndAiPane(
-                    uiState = uiState,
-                    onTargetPlatformChanged = { viewModel.setTargetPlatform(it) },
-                    onFilterChanged = { viewModel.setSeverityFilter(it) },
-                    onClearLogs = { viewModel.clearDebugLogs() },
-                    onPromptChanged = { viewModel.updateAiPrompt(it) },
-                    onAskAi = { viewModel.askAiCodingAssistant(it) },
-                    onStopAi = { viewModel.stopAiCodingAssistant() },
-                    onApplyCode = { viewModel.applyAiExtractedCode() }
-                )
+
+            if (uiState.activePane == StudioPane.CODE) {
+                Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize()) {
+                    CodeEditorPane(
+                        uiState = uiState,
+                        onSelectFile = { viewModel.selectFile(it) },
+                        onAddFile = { showNewFileDialog = true },
+                        onDeleteFile = { viewModel.deleteFile(it) },
+                        onTextChanged = { viewModel.onEditorTextChanged(it) },
+                        onRunPreview = { viewModel.reloadPreview() },
+                        onUndo = { viewModel.undoLastAiApply() },
+                        onOpenDebug = { viewModel.setActivePane(StudioPane.AI_DEBUG) }
+                    )
+                }
+            } else if (uiState.activePane == StudioPane.AI_DEBUG) {
+                Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize()) {
+                    DebugAndAiPane(
+                        uiState = uiState,
+                        onTargetPlatformChanged = { viewModel.setTargetPlatform(it) },
+                        onToggleCodingPreset = { viewModel.toggleCodingPreset() },
+                        onFilterChanged = { viewModel.setSeverityFilter(it) },
+                        onClearLogs = { viewModel.clearDebugLogs() },
+                        onExportLogTxt = { exportErrorLogLauncher.launch("${projectBaseName}_error_log.txt") },
+                        onOpenHistory = { showHistoryDialog = true },
+                        onOpenSelfTest = { showSelfTestDialog = true },
+                        onPromptChanged = { viewModel.updateAiPrompt(it) },
+                        onAskAi = { viewModel.askAiCodingAssistant(it) },
+                        onAutoFix = {
+                            viewModel.runAutonomousAiFix(
+                                "Diagnose and fix all static validation and runtime console errors cleanly."
+                            )
+                        },
+                        onStopAi = { viewModel.stopAiCodingAssistant() },
+                        onApplyCode = { viewModel.applyAiExtractedCode() },
+                        onRollbackCheckpoint = { viewModel.rollbackToCheckpoint(it) }
+                    )
+                }
             }
         }
     }
@@ -380,6 +439,121 @@ fun StudioScreen(
             }
         )
     }
+
+    if (showHistoryDialog) {
+        AlertDialog(
+            onDismissRequest = { showHistoryDialog = false },
+            title = { Text("Checkpoints & Repair History") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("Project Checkpoints (${uiState.checkpoints.size}):", style = MaterialTheme.typography.labelLarge)
+                    if (uiState.checkpoints.isEmpty()) {
+                        Text("No checkpoints created yet.", style = MaterialTheme.typography.bodySmall)
+                    } else {
+                        uiState.checkpoints.take(8).forEach { cp ->
+                            val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(cp.createdAt))
+                            Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(8.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("$ts • ${cp.fileCount} files", style = MaterialTheme.typography.labelMedium)
+                                        Text(cp.reason, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    }
+                                    TextButton(onClick = {
+                                        viewModel.rollbackToCheckpoint(cp.id)
+                                        showHistoryDialog = false
+                                    }) { Text("Restore") }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalDivider()
+                    val attempts = uiState.debugHistory?.repairAttempts.orEmpty()
+                    Text("Persistent Repair Attempts (${attempts.size}):", style = MaterialTheme.typography.labelLarge)
+                    if (attempts.isEmpty()) {
+                        Text("No automated repair attempts recorded yet.", style = MaterialTheme.typography.bodySmall)
+                    } else {
+                        attempts.takeLast(8).reversed().forEach { att ->
+                            Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(8.dp)) {
+                                Column(modifier = Modifier.fillMaxWidth().padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text("${att.status.label} (${att.iterationCount} iter)", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                                    Text("Before: ${att.preErrorSignatures.size} -> After: ${att.postErrorSignatures.size} errors", style = MaterialTheme.typography.bodySmall)
+                                    Text(att.summary, style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showHistoryDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    if (showSelfTestDialog) {
+        AlertDialog(
+            onDismissRequest = { if (!uiState.isRunningSelfTest) showSelfTestDialog = false },
+            title = { Text("Gemma 4 E4B Deliberate-Bug Self-Test") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        "Runs 3 real temporary projects containing deliberately injected HTML, CSS, and JavaScript bugs through your actual loaded Gemma 4 E4B model + live WebView smoke verification (zero simulated AI).",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    if (uiState.isRunningSelfTest) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                    if (uiState.selfTestStatus.isNotBlank()) {
+                        Text(uiState.selfTestStatus, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
+                    }
+                    uiState.selfTestResults.forEach { res ->
+                        Surface(
+                            color = if (res.passed) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.errorContainer,
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Column(modifier = Modifier.fillMaxWidth().padding(8.dp)) {
+                                Text(
+                                    "${if (res.passed) "PASS" else "FAIL"}: ${res.name}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    "${res.outcomeStatus.label} | Errors ${res.preErrorsCount} -> ${res.postErrorsCount}",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                                Text(res.details, style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                if (uiState.isRunningSelfTest) {
+                    Button(onClick = { viewModel.cancelSelfTestSuite() }) { Text("Stop") }
+                } else {
+                    Button(
+                        onClick = { viewModel.runGemmaSelfTestSuite() },
+                        modifier = Modifier.testTag("run_gemma_selftest_button")
+                    ) { Text("Run Real Test") }
+                }
+            },
+            dismissButton = {
+                if (!uiState.isRunningSelfTest) {
+                    TextButton(onClick = { showSelfTestDialog = false }) { Text("Close") }
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -390,10 +564,10 @@ private fun CodeEditorPane(
     onDeleteFile: (String) -> Unit,
     onTextChanged: (String) -> Unit,
     onRunPreview: () -> Unit,
-    onUndo: () -> Unit
+    onUndo: () -> Unit,
+    onOpenDebug: () -> Unit
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
-        // File tabs row
         LazyRow(
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -423,18 +597,17 @@ private fun CodeEditorPane(
                     leadingIcon = { Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp)) }
                 )
             }
-            if (uiState.previousEditorText != null) {
+            if (uiState.checkpoints.isNotEmpty() || uiState.previousEditorText != null) {
                 item {
                     AssistChip(
                         onClick = onUndo,
-                        label = { Text("Undo AI") },
+                        label = { Text("Rollback") },
                         leadingIcon = { Icon(Icons.Default.Undo, contentDescription = null, modifier = Modifier.size(16.dp)) }
                     )
                 }
             }
         }
 
-        // Quick Coding Symbols Bar for fast touch editing on S25 Ultra
         val quickSymbols = listOf("<", ">", "/", "{", "}", "(", ")", ";", "=", "\"", "'", "=>")
         Row(
             modifier = Modifier
@@ -461,6 +634,7 @@ private fun CodeEditorPane(
         }
 
         val lineCount = remember(uiState.editorText) { uiState.editorText.count { it == '\n' } + 1 }
+        val staticErrors = uiState.validationReport?.errors.orEmpty()
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -468,11 +642,21 @@ private fun CodeEditorPane(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                "${uiState.activeFileName} • $lineCount lines",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "${uiState.activeFileName} • $lineCount lines",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (staticErrors.isNotEmpty()) {
+                    Text(
+                        "${staticErrors.size} static syntax error(s) — tap Debug",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.pointerInput(Unit) { detectTapGestures(onTap = { onOpenDebug() }) }
+                    )
+                }
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (uiState.activeFileName != "index.html") {
                     TextButton(onClick = { onDeleteFile(uiState.activeFileName) }) {
@@ -513,14 +697,19 @@ private fun LivePreviewPane(
     html: String,
     reloadNonce: Int,
     errorCount: Int,
+    lastVerification: com.example.studio.PreviewVerificationResult?,
     targetPlatform: StudioTargetPlatform,
     rg35xxspPadEnabled: Boolean,
     onTogglePad: () -> Unit,
     onReload: () -> Unit,
     onOpenDebug: () -> Unit,
-    onConsoleLog: (ConsoleSeverity, String, String) -> Unit
+    onConsoleLog: (ConsoleSeverity, String, String, Int?) -> Unit,
+    onSmokeTestCompleted: (Int, String?) -> Unit
 ) {
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    val latestNonce by rememberUpdatedState(reloadNonce)
+    val latestConsoleLog by rememberUpdatedState(onConsoleLog)
+    val latestSmokeCompleted by rememberUpdatedState(onSmokeTestCompleted)
 
     fun sendVirtualKey(code: String, down: Boolean) {
         val type = if (down) "keydown" else "keyup"
@@ -547,17 +736,28 @@ private fun LivePreviewPane(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                if (targetPlatform == StudioTargetPlatform.RG35XXSP_NATIVE) {
-                    "RG35XXSP Native Preflight"
-                } else if (rg35xxspPadEnabled) {
-                    "RG35XXSP 4:3 Simulator"
-                } else {
-                    "Sandboxed HTML5 Runtime"
-                },
-                style = MaterialTheme.typography.labelMedium,
-                modifier = Modifier.weight(1f)
-            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    if (targetPlatform == StudioTargetPlatform.RG35XXSP_NATIVE) {
+                        "RG35XXSP Native Preflight"
+                    } else if (rg35xxspPadEnabled) {
+                        "RG35XXSP 4:3 Simulator"
+                    } else {
+                        "Sandboxed HTML5 Runtime"
+                    },
+                    style = MaterialTheme.typography.labelMedium
+                )
+                lastVerification?.let { v ->
+                    Text(
+                        if (v.passed) "Verified OK • ${v.nonZeroCanvasCount}/${v.canvasCount} canvas • ${v.domNodeCount} nodes"
+                        else "Check failed • ${v.functionalCheckNotes.firstOrNull().orEmpty()}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (v.passed) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (targetPlatform != StudioTargetPlatform.RG35XXSP_NATIVE) {
                     FilterChip(
@@ -574,7 +774,7 @@ private fun LivePreviewPane(
                     leadingIcon = { Icon(Icons.Default.BugReport, contentDescription = null, modifier = Modifier.size(16.dp)) }
                 )
                 IconButton(onClick = onReload) {
-                    Icon(Icons.Default.Refresh, contentDescription = "Reload preview")
+                    Icon(Icons.Default.Refresh, contentDescription = "Reload & Verify preview")
                 }
             }
         }
@@ -601,13 +801,13 @@ private fun LivePreviewPane(
                         addJavascriptInterface(
                             object {
                                 @JavascriptInterface
-                                fun postLog(level: String, message: String) {
+                                fun postLog(level: String, message: String, sourceHint: String) {
                                     val sev = when (level.uppercase()) {
                                         "ERROR" -> ConsoleSeverity.ERROR
                                         "WARN" -> ConsoleSeverity.WARN
                                         else -> ConsoleSeverity.LOG
                                     }
-                                    post { onConsoleLog(sev, message, "runtime") }
+                                    post { latestConsoleLog(sev, message, sourceHint, null) }
                                 }
                             },
                             "PocketPalDebug"
@@ -620,21 +820,53 @@ private fun LivePreviewPane(
                                     ConsoleMessage.MessageLevel.WARNING -> ConsoleSeverity.WARN
                                     else -> ConsoleSeverity.LOG
                                 }
-                                onConsoleLog(sev, cm.message(), "line ${cm.lineNumber()}")
+                                val lineNum = cm.lineNumber().takeIf { it > 0 }
+                                latestConsoleLog(sev, cm.message(), "line ${cm.lineNumber()}", lineNum)
                                 return true
                             }
                         }
 
                         webViewClient = object : WebViewClient() {
+                            override fun shouldInterceptRequest(
+                                view: WebView,
+                                request: WebResourceRequest
+                            ): WebResourceResponse? {
+                                val url = request.url?.toString()?.lowercase().orEmpty()
+                                if (url.endsWith("/favicon.ico") || url.contains("favicon.ico")) {
+                                    return WebResourceResponse("image/x-icon", "UTF-8", ByteArrayInputStream(ByteArray(0)))
+                                }
+                                return super.shouldInterceptRequest(view, request)
+                            }
+
                             override fun onReceivedError(
                                 view: WebView,
                                 request: WebResourceRequest,
                                 error: WebResourceError
                             ) {
-                                onConsoleLog(
+                                val url = request.url?.toString().orEmpty()
+                                if (url.contains("favicon.ico", ignoreCase = true)) return
+                                latestConsoleLog(
                                     ConsoleSeverity.ERROR,
                                     error.description?.toString() ?: "WebView load error",
-                                    request.url?.toString() ?: ""
+                                    url,
+                                    null
+                                )
+                            }
+
+                            override fun onPageFinished(view: WebView, url: String?) {
+                                super.onPageFinished(view, url)
+                                val scheduledNonce = latestNonce
+                                view.postDelayed(
+                                    {
+                                        if (scheduledNonce == latestNonce) {
+                                            view.evaluateJavascript(
+                                                "(window.__pocketpalCheckStateNow ? window.__pocketpalCheckStateNow() : null);"
+                                            ) { raw ->
+                                                latestSmokeCompleted(scheduledNonce, raw)
+                                            }
+                                        }
+                                    },
+                                    450L
                                 )
                             }
                         }
@@ -642,7 +874,7 @@ private fun LivePreviewPane(
                 },
                 update = { webView ->
                     val tag = "nonce:$reloadNonce:${html.hashCode()}"
-                    if (webView.tag != tag) {
+                    if (webView.tag != tag && html.isNotEmpty()) {
                         webView.tag = tag
                         webView.loadDataWithBaseURL("https://pocketpal.local/", html, "text/html", "UTF-8", null)
                     }
@@ -720,12 +952,18 @@ private fun HandheldKeyButton(
 private fun DebugAndAiPane(
     uiState: StudioUiState,
     onTargetPlatformChanged: (StudioTargetPlatform) -> Unit,
+    onToggleCodingPreset: () -> Unit,
     onFilterChanged: (ConsoleSeverity?) -> Unit,
     onClearLogs: () -> Unit,
+    onExportLogTxt: () -> Unit,
+    onOpenHistory: () -> Unit,
+    onOpenSelfTest: () -> Unit,
     onPromptChanged: (String) -> Unit,
     onAskAi: (String?) -> Unit,
+    onAutoFix: () -> Unit,
     onStopAi: () -> Unit,
-    onApplyCode: () -> Unit
+    onApplyCode: () -> Unit,
+    onRollbackCheckpoint: (String) -> Unit
 ) {
     val filteredLogs = remember(uiState.debugLogs, uiState.severityFilter) {
         val f = uiState.severityFilter
@@ -738,7 +976,6 @@ private fun DebugAndAiPane(
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // Target Platform selector for AI code generation
         LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             items(StudioTargetPlatform.entries) { platform ->
                 FilterChip(
@@ -747,15 +984,53 @@ private fun DebugAndAiPane(
                     label = { Text(platform.label, style = MaterialTheme.typography.labelSmall) }
                 )
             }
+            item {
+                FilterChip(
+                    selected = uiState.codingPresetEnabled,
+                    onClick = onToggleCodingPreset,
+                    label = {
+                        Text(
+                            if (uiState.codingPresetEnabled) "Coding ${"%.2f".format(uiState.codingTemperature)}°"
+                            else "Standard Temp",
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    },
+                    modifier = Modifier.testTag("coding_preset_chip")
+                )
+            }
         }
 
-        // Console Header + Filters
+        // Static validation banner if issues exist
+        val staticReport = uiState.validationReport
+        if (staticReport != null && !staticReport.isValid) {
+            Surface(color = MaterialTheme.colorScheme.errorContainer, shape = RoundedCornerShape(10.dp)) {
+                Column(modifier = Modifier.fillMaxWidth().padding(8.dp)) {
+                    Text(
+                        "Static Validation: ${staticReport.errors.size} error(s)",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onErrorContainer
+                    )
+                    staticReport.errors.take(3).forEach { err ->
+                        val loc = if (err.line != null) "${err.fileName}:${err.line}" else err.fileName
+                        Text(
+                            "• $loc — ${err.message}",
+                            fontFamily = JetBrainsMonoFontFamily,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    }
+                }
+            }
+        }
+
+        // Console Header + Filters + Export error_log.txt
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            Text("Live Console", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+            Text("Console", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
             FilterChip(
                 selected = uiState.severityFilter == null,
                 onClick = { onFilterChanged(null) },
@@ -766,21 +1041,26 @@ private fun DebugAndAiPane(
                 onClick = { onFilterChanged(ConsoleSeverity.ERROR) },
                 label = { Text("Errors") }
             )
+            IconButton(
+                onClick = onExportLogTxt,
+                modifier = Modifier.testTag("export_error_log_button")
+            ) {
+                Icon(Icons.Default.Description, contentDescription = "Export error_log.txt")
+            }
             TextButton(onClick = onClearLogs) { Text("Clear") }
         }
 
-        // Console Log List
         Surface(
             shape = RoundedCornerShape(12.dp),
             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
             modifier = Modifier
                 .fillMaxWidth()
-                .height(160.dp)
+                .height(132.dp)
         ) {
             if (filteredLogs.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
-                        "No console events yet. Run Preview to capture logs & errors.",
+                        "No console events yet. Run Preview to capture logs & source-mapped errors.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -796,8 +1076,10 @@ private fun DebugAndAiPane(
                             ConsoleSeverity.WARN -> MaterialTheme.colorScheme.tertiary
                             ConsoleSeverity.LOG -> MaterialTheme.colorScheme.secondary
                         }
+                        val countTag = if (log.occurrenceCount > 1) " [x${log.occurrenceCount}]" else ""
+                        val locTag = log.displayLocation.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
                         Text(
-                            text = "[${log.timestamp}] ${log.severity.name}: ${log.message} ${if (log.source.isNotBlank()) "(${log.source})" else ""}",
+                            text = "[${log.lastTimestamp}] ${log.severity.name}$locTag$countTag: ${log.message}",
                             fontFamily = JetBrainsMonoFontFamily,
                             style = MaterialTheme.typography.bodySmall,
                             color = color
@@ -807,33 +1089,86 @@ private fun DebugAndAiPane(
             }
         }
 
-        // Offline AI Coding Assistant
+        // Autonomous Repair & Tool Buttons
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            OutlinedButton(
-                onClick = { onAskAi("Fix any bugs or console errors in this project and return the full corrected files.") },
+            Button(
+                onClick = onAutoFix,
                 enabled = !uiState.isAiGenerating,
-                modifier = Modifier.weight(1f).testTag("ai_fix_errors_button")
+                modifier = Modifier.weight(1.2f).testTag("ai_fix_errors_button")
             ) {
                 Icon(Icons.Default.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("Fix Bugs", maxLines = 1)
+                Text("Auto-Fix & Verify", maxLines = 1)
             }
             OutlinedButton(
-                onClick = { onAskAi("Add procedural map generation and procedural sprite graphics with zero external assets.") },
+                onClick = onOpenSelfTest,
                 enabled = !uiState.isAiGenerating,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(1f).testTag("open_gemma_selftest_button")
             ) {
-                Text("Proc-Gen", maxLines = 1)
+                Icon(Icons.Default.Science, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Self-Test", maxLines = 1)
             }
             OutlinedButton(
-                onClick = { onAskAi("Explain how this code works step by step.") },
-                enabled = !uiState.isAiGenerating,
-                modifier = Modifier.weight(1f)
+                onClick = onOpenHistory,
+                modifier = Modifier.weight(0.9f)
             ) {
-                Text("Explain", maxLines = 1)
+                Text("History", maxLines = 1)
+            }
+        }
+
+        // Autonomous repair live progress or verified result card
+        uiState.repairProgress?.let { prog ->
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
+                Column(modifier = Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(prog.phaseLabel, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                    LinearProgressIndicator(
+                        progress = { prog.iteration.toFloat() / prog.maxIterations.coerceAtLeast(1) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (prog.toolsExecuted.isNotEmpty()) {
+                        Text(
+                            "Tools: ${prog.toolsExecuted.joinToString(" -> ")}",
+                            fontFamily = JetBrainsMonoFontFamily,
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+                }
+            }
+        } ?: uiState.lastRepairReport?.let { rep ->
+            val containerColor = when (rep.outcomeStatus) {
+                RepairOutcomeStatus.VERIFIED_FIXED -> MaterialTheme.colorScheme.secondaryContainer
+                RepairOutcomeStatus.ROLLED_BACK_REGRESSION,
+                RepairOutcomeStatus.ROLLED_BACK_VALIDATION,
+                RepairOutcomeStatus.BLOCKED_OR_FAILED -> MaterialTheme.colorScheme.errorContainer
+                else -> MaterialTheme.colorScheme.surfaceVariant
+            }
+            Card(colors = CardDefaults.cardColors(containerColor = containerColor)) {
+                Column(modifier = Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            if (rep.outcomeStatus == RepairOutcomeStatus.VERIFIED_FIXED) Icons.Default.CheckCircle else Icons.Default.BugReport,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "${rep.outcomeStatus.label} • Errors ${rep.preErrorCount} -> ${rep.postErrorCount}",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (!rep.rolledBack) {
+                            TextButton(onClick = { onRollbackCheckpoint(rep.checkpointId) }) {
+                                Text("Rollback")
+                            }
+                        }
+                    }
+                    Text(rep.summary, style = MaterialTheme.typography.bodySmall)
+                }
             }
         }
 
@@ -850,7 +1185,7 @@ private fun DebugAndAiPane(
                 modifier = Modifier.weight(1f).testTag("studio_ai_prompt_input")
             )
             if (uiState.isAiGenerating) {
-                Button(onClick = onStopAi) {
+                Button(onClick = onStopAi, modifier = Modifier.testTag("studio_ai_stop_button")) {
                     Icon(Icons.Default.Stop, contentDescription = "Stop")
                 }
             } else {
@@ -882,7 +1217,7 @@ private fun DebugAndAiPane(
                                 onClick = onApplyCode,
                                 modifier = Modifier.testTag("apply_ai_code_button")
                             ) {
-                                Text(if (fileCount > 1) "Apply All ($fileCount) & Play" else "Apply to ${uiState.activeFileName}")
+                                Text(if (fileCount > 1) "Apply All ($fileCount) & Verify" else "Apply & Verify")
                             }
                         }
                     }

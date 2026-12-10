@@ -3,12 +3,13 @@ package com.example.studio
 data class ExtractedCodeBundle(
     val files: Map<String, String>,
     val isWebProject: Boolean,
-    val isNativeAnbernicProject: Boolean = false
+    val isNativeAnbernicProject: Boolean = false,
+    val rejectedBlocks: List<String> = emptyList()
 )
 
 /**
  * Extracts single or multi-file code blocks (HTML/CSS/JS as well as Python/Shell/C/Lua for Anbernic RG35XXSP)
- * from AI markdown responses.
+ * from AI markdown responses, enforcing filename validity and language-to-filename type matching.
  */
 object CodeBundleExtractor {
 
@@ -19,18 +20,48 @@ object CodeBundleExtractor {
         if (matches.isEmpty()) return null
 
         val files = linkedMapOf<String, String>()
+        val rejected = mutableListOf<String>()
         var lastEnd = 0
 
         for (match in matches) {
             val lang = match.groupValues[1].trim().lowercase()
+            if (lang == "tool_call" || lang == "tool" || lang == "json") {
+                // Skip structured tool call blocks unless explicitly tagged as a .json filename
+                val before = markdown.substring(lastEnd, match.range.first).takeLast(120).lowercase()
+                if (lang != "json" || !before.contains(".json")) {
+                    lastEnd = match.range.last + 1
+                    continue
+                }
+            }
+
             val code = match.groupValues[2].trim()
             if (code.length < 15) {
                 lastEnd = match.range.last + 1
                 continue
             }
 
-            val contextBefore = markdown.substring(lastEnd, match.range.first).takeLast(200).lowercase()
-            val targetName = inferFileName(lang, contextBefore, code, files)
+            val contextBefore = markdown.substring(lastEnd, match.range.first).takeLast(220).lowercase()
+            var targetName = inferFileName(lang, contextBefore, code, files)
+
+            // Validate filename safety & content-type match; auto-correct if contextBefore named the wrong file
+            val mismatch = WebCodeValidator.validateContentMatchesFilename(targetName, code)
+            if (mismatch != null) {
+                val byContent = inferFileNameFromContentOnly(lang, code)
+                if (byContent != null && WebCodeValidator.validateContentMatchesFilename(byContent, code) == null) {
+                    targetName = byContent
+                } else {
+                    rejected.add("Skipped '$targetName': ${mismatch.message}")
+                    lastEnd = match.range.last + 1
+                    continue
+                }
+            }
+
+            if (!WebCodeValidator.isValidSafeFileName(targetName)) {
+                rejected.add("Skipped invalid filename '$targetName'")
+                lastEnd = match.range.last + 1
+                continue
+            }
+
             val existing = files[targetName]
             if (existing == null || code.length > existing.length) {
                 files[targetName] = code
@@ -54,7 +85,8 @@ object CodeBundleExtractor {
         return ExtractedCodeBundle(
             files = files,
             isWebProject = isWeb,
-            isNativeAnbernicProject = isNativeAnbernic
+            isNativeAnbernicProject = isNativeAnbernic,
+            rejectedBlocks = rejected
         )
     }
 
@@ -71,6 +103,11 @@ object CodeBundleExtractor {
             return explicitNameMatch.groupValues[1]
         }
 
+        return inferFileNameFromContentOnly(lang, code)
+            ?: if ("index.html" !in alreadyFound) "index.html" else "module_${alreadyFound.size + 1}.txt"
+    }
+
+    private fun inferFileNameFromContentOnly(lang: String, code: String): String? {
         return when {
             lang in setOf("html", "htm") || code.contains("<!DOCTYPE", ignoreCase = true) || code.contains("<html", ignoreCase = true) -> "index.html"
             lang == "css" -> "style.css"
@@ -81,8 +118,7 @@ object CodeBundleExtractor {
             lang == "lua" -> "main.lua"
             code.contains("requestAnimationFrame") || code.contains("document.getElementById") || code.contains("addEventListener") -> "game.js"
             code.contains("{") && code.contains("}") && !code.contains("function ") && !code.contains("const ") && !code.contains("let ") -> "style.css"
-            "index.html" !in alreadyFound -> "index.html"
-            else -> "module_${alreadyFound.size + 1}.txt"
+            else -> null
         }
     }
 }

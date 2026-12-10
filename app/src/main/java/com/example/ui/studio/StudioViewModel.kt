@@ -7,10 +7,31 @@ import com.example.PocketPalApplication
 import com.example.ai.EnginePhase
 import com.example.data.db.CodingProjectEntity
 import com.example.data.prefs.AppSettings
+import com.example.studio.AutonomousRepairReport
 import com.example.studio.CodeBundleExtractor
+import com.example.studio.ConsoleErrorDeduplicator
+import com.example.studio.ConsoleSeverity
+import com.example.studio.DeduplicatedLogEntry
+import com.example.studio.ErrorLogFormatter
 import com.example.studio.ExtractedCodeBundle
+import com.example.studio.GemmaRepairSelfTestRunner
+import com.example.studio.LocalEngineStudioInferenceClient
+import com.example.studio.PersistentDebugHistory
+import com.example.studio.PreviewBundleResult
+import com.example.studio.PreviewVerificationResult
+import com.example.studio.ProjectCheckpoint
 import com.example.studio.ProjectFileItem
 import com.example.studio.ProjectTemplate
+import com.example.studio.RepairOutcomeStatus
+import com.example.studio.RepairProgressUpdate
+import com.example.studio.SelfTestScenarioResult
+import com.example.studio.SourceLineMapping
+import com.example.studio.StudioContextBuilder
+import com.example.studio.StudioRepairOrchestrator
+import com.example.studio.ValidationReport
+import com.example.studio.WebCodeValidator
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -19,16 +40,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-
-enum class ConsoleSeverity { LOG, WARN, ERROR }
-
-data class DebugLogEntry(
-    val id: Long,
-    val severity: ConsoleSeverity,
-    val message: String,
-    val source: String = "",
-    val timestamp: String
-)
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
 
 enum class StudioPane { CODE, PREVIEW, AI_DEBUG }
 
@@ -43,20 +56,32 @@ data class StudioUiState(
     val files: List<ProjectFileItem> = emptyList(),
     val activeFileName: String = "index.html",
     val editorText: String = "",
-    val previousEditorText: String? = null, // for single-tap undo after AI apply
+    val previousEditorText: String? = null,
     val hasUnsavedChanges: Boolean = false,
     val previewHtml: String = "",
+    val previewLineMappings: List<SourceLineMapping> = emptyList(),
     val previewNonce: Int = 0,
     val activePane: StudioPane = StudioPane.CODE,
     val targetPlatform: StudioTargetPlatform = StudioTargetPlatform.HTML5_TOUCH,
     val rg35xxspPadEnabled: Boolean = false,
-    val debugLogs: List<DebugLogEntry> = emptyList(),
+    val debugLogs: List<DeduplicatedLogEntry> = emptyList(),
     val severityFilter: ConsoleSeverity? = null,
+    val validationReport: ValidationReport? = null,
+    val lastVerification: PreviewVerificationResult? = null,
+    val checkpoints: List<ProjectCheckpoint> = emptyList(),
+    val debugHistory: PersistentDebugHistory? = null,
+    val codingPresetEnabled: Boolean = true,
+    val codingTemperature: Float = 0.15f,
     val aiPrompt: String = "",
     val aiReply: String = "",
     val aiExtractedCode: String? = null,
     val aiExtractedBundle: ExtractedCodeBundle? = null,
     val isAiGenerating: Boolean = false,
+    val repairProgress: RepairProgressUpdate? = null,
+    val lastRepairReport: AutonomousRepairReport? = null,
+    val isRunningSelfTest: Boolean = false,
+    val selfTestStatus: String = "",
+    val selfTestResults: List<SelfTestScenarioResult> = emptyList(),
     val statusMessage: String? = null
 )
 
@@ -74,9 +99,27 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
     private val _uiState = MutableStateFlow(StudioUiState())
     val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()
 
-    private var logCounter = 0L
+    private val consoleDeduplicator = ConsoleErrorDeduplicator()
+    private var activeRepairJob: Job? = null
+    private var activeSelfTestJob: Job? = null
+
+    @Volatile
+    private var pendingVerificationDeferred: CompletableDeferred<PreviewVerificationResult>? = null
+
+    @Volatile
+    private var pendingVerificationNonce: Int = -1
 
     init {
+        viewModelScope.launch {
+            settingsFlow.collect { s ->
+                _uiState.update {
+                    it.copy(
+                        codingPresetEnabled = s.codingPresetEnabled,
+                        codingTemperature = s.codingTemperature
+                    )
+                }
+            }
+        }
         viewModelScope.launch {
             workspace.ensureStarterProjectIfEmpty()
             projects.collect { list ->
@@ -97,14 +140,21 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
 
     fun openProject(project: CodingProjectEntity) {
         viewModelScope.launch {
+            consoleDeduplicator.clear()
             val files = workspace.listProjectFiles(project)
+            val allContents = workspace.readAllProjectFiles(project)
+            val validation = WebCodeValidator.validateProjectFiles(allContents)
+            val checkpoints = workspace.listCheckpoints(project)
+            val history = workspace.loadDebugHistory(project)
+
             val targetFile = files.firstOrNull { it.name == "main.py" }?.name
                 ?: files.firstOrNull { it.name == "game.js" }?.name
                 ?: files.firstOrNull()?.name
                 ?: "index.html"
-            val text = workspace.readFile(project, targetFile)
-            val preview = workspace.buildPreviewHtml(project)
+            val text = allContents[targetFile] ?: workspace.readFile(project, targetFile)
+            val bundle = workspace.buildPreviewHtmlWithSourceMap(project)
             val inferredPlatform = inferTargetPlatform(project, files)
+
             _uiState.update {
                 it.copy(
                     selectedProject = project,
@@ -113,11 +163,17 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                     editorText = text,
                     previousEditorText = null,
                     hasUnsavedChanges = false,
-                    previewHtml = preview,
+                    previewHtml = bundle.html,
+                    previewLineMappings = bundle.lineMappings,
                     previewNonce = it.previewNonce + 1,
                     targetPlatform = inferredPlatform,
                     rg35xxspPadEnabled = inferredPlatform == StudioTargetPlatform.RG35XXSP_HTML5 && !text.contains("data-key="),
-                    debugLogs = emptyList()
+                    debugLogs = emptyList(),
+                    validationReport = validation,
+                    lastVerification = null,
+                    checkpoints = checkpoints,
+                    debugHistory = history,
+                    lastRepairReport = null
                 )
             }
         }
@@ -141,21 +197,34 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
         _uiState.update { it.copy(rg35xxspPadEnabled = !it.rg35xxspPadEnabled) }
     }
 
+    fun toggleCodingPreset() {
+        viewModelScope.launch {
+            val s = settingsFlow.value
+            app.settingsStore.updateCodingPreset(
+                enabled = !s.codingPresetEnabled,
+                temperature = s.codingTemperature,
+                topK = s.codingTopK,
+                topP = s.codingTopP
+            )
+        }
+    }
+
     fun selectFile(fileName: String) {
         val project = _uiState.value.selectedProject ?: return
         viewModelScope.launch {
-            // Auto-save current file before switching
             if (_uiState.value.hasUnsavedChanges) {
                 workspace.writeFile(project, _uiState.value.activeFileName, _uiState.value.editorText)
             }
             val text = workspace.readFile(project, fileName)
             val files = workspace.listProjectFiles(project)
+            val validation = WebCodeValidator.validateProjectFiles(workspace.readAllProjectFiles(project))
             _uiState.update {
                 it.copy(
                     files = files,
                     activeFileName = fileName,
                     editorText = text,
-                    hasUnsavedChanges = false
+                    hasUnsavedChanges = false,
+                    validationReport = validation
                 )
             }
         }
@@ -172,16 +241,27 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
         viewModelScope.launch {
             workspace.writeFile(project, fileName, text)
             val files = workspace.listProjectFiles(project)
-            val html = workspace.buildPreviewHtml(project)
+            val allContents = workspace.readAllProjectFiles(project)
+            val validation = WebCodeValidator.validateProjectFiles(allContents)
+            if (switchToPreview) {
+                consoleDeduplicator.clear()
+            }
+            val bundle = workspace.buildPreviewHtmlWithSourceMap(project)
             _uiState.update {
                 it.copy(
                     files = files,
                     hasUnsavedChanges = false,
-                    previewHtml = html,
+                    previewHtml = bundle.html,
+                    previewLineMappings = bundle.lineMappings,
                     previewNonce = it.previewNonce + 1,
                     debugLogs = if (switchToPreview) emptyList() else it.debugLogs,
+                    validationReport = validation,
                     activePane = if (switchToPreview) StudioPane.PREVIEW else it.activePane,
-                    statusMessage = "Saved $fileName"
+                    statusMessage = if (validation.isValid) {
+                        "Saved $fileName (Static validation OK)"
+                    } else {
+                        "Saved $fileName — ${validation.errors.size} static syntax warning/error(s)"
+                    }
                 )
             }
         }
@@ -206,7 +286,10 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
     fun createNewFile(fileName: String) {
         val project = _uiState.value.selectedProject ?: return
         val clean = fileName.trim()
-        if (clean.isEmpty() || clean.contains("..") || clean.contains("/")) return
+        if (!WebCodeValidator.isValidSafeFileName(clean)) {
+            _uiState.update { it.copy(statusMessage = "Invalid filename '$clean'. Use safe letters/numbers and valid extension (.html, .css, .js, .py, .sh).") }
+            return
+        }
         viewModelScope.launch {
             val starter = when {
                 clean.endsWith(".js") -> "// $clean\nconsole.log('$clean loaded');\n"
@@ -256,21 +339,14 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
         saveCurrentFileAndRefreshPreview(switchToPreview = true)
     }
 
-    fun appendDebugLog(severity: ConsoleSeverity, message: String, source: String = "") {
-        val stamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
-        val entry = DebugLogEntry(
-            id = ++logCounter,
-            severity = severity,
-            message = message,
-            source = source,
-            timestamp = stamp
-        )
-        _uiState.update {
-            it.copy(debugLogs = (it.debugLogs + entry).takeLast(120))
-        }
+    fun appendDebugLog(severity: ConsoleSeverity, message: String, source: String = "", explicitLine: Int? = null) {
+        val mappings = _uiState.value.previewLineMappings
+        val updated = consoleDeduplicator.record(severity, message, source, mappings, explicitLine)
+        _uiState.update { it.copy(debugLogs = updated) }
     }
 
     fun clearDebugLogs() {
+        consoleDeduplicator.clear()
         _uiState.update { it.copy(debugLogs = emptyList()) }
     }
 
@@ -282,6 +358,82 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
         _uiState.update { it.copy(aiPrompt = prompt) }
     }
 
+    /**
+     * Called by LivePreviewPane after WebView finishes rendering and executes `window.__pocketpalCheckStateNow()`.
+     */
+    fun onPreviewSmokeTestCompleted(nonce: Int, rawJson: String?) {
+        val parsed = parseSmokeJson(rawJson)
+        val isNative = _uiState.value.targetPlatform == StudioTargetPlatform.RG35XXSP_NATIVE
+        val currentErrors = consoleDeduplicator.snapshot().filter { it.severity == ConsoleSeverity.ERROR }
+
+        val notes = mutableListOf<String>()
+        if (parsed.readyState != "complete") notes.add("DOM readyState=${parsed.readyState}")
+        if (parsed.domNodeCount == 0) notes.add("DOM appears empty (0 elements)")
+        if (parsed.canvasCount > 0 && parsed.nonZeroCanvasCount == 0) notes.add("Canvas size is 0x0")
+        if (!parsed.context2dOk) notes.add("Canvas context unavailable")
+        if (currentErrors.isNotEmpty()) notes.add("${currentErrors.size} runtime console error(s) captured")
+        if (notes.isEmpty()) {
+            notes.add("DOM (${parsed.domNodeCount} nodes), canvas (${parsed.nonZeroCanvasCount}/${parsed.canvasCount}), RAF=${parsed.frameTickOk} OK")
+        }
+
+        val passed = if (isNative) {
+            currentErrors.isEmpty() && parsed.domNodeCount > 0
+        } else {
+            parsed.domNodeCount > 0 &&
+                (parsed.canvasCount == 0 || parsed.nonZeroCanvasCount > 0) &&
+                parsed.context2dOk &&
+                currentErrors.isEmpty()
+        }
+
+        val result = parsed.copy(
+            runtimeErrors = currentErrors,
+            functionalCheckNotes = notes,
+            passed = passed
+        )
+        _uiState.update { it.copy(lastVerification = result) }
+
+        if (nonce == pendingVerificationNonce) {
+            pendingVerificationDeferred?.complete(result)
+            pendingVerificationDeferred = null
+        }
+    }
+
+    private suspend fun runWebViewVerificationForBundle(
+        project: CodingProjectEntity,
+        bundle: PreviewBundleResult
+    ): PreviewVerificationResult {
+        consoleDeduplicator.clear()
+        val deferred = CompletableDeferred<PreviewVerificationResult>()
+        val nextNonce = _uiState.value.previewNonce + 1
+        pendingVerificationNonce = nextNonce
+        pendingVerificationDeferred = deferred
+
+        _uiState.update {
+            it.copy(
+                previewHtml = bundle.html,
+                previewLineMappings = bundle.lineMappings,
+                previewNonce = nextNonce,
+                debugLogs = emptyList()
+            )
+        }
+
+        val outcome = withTimeoutOrNull(4500L) {
+            deferred.await()
+        }
+        if (outcome != null) return outcome
+
+        // Timeout fallback using whatever console errors were already caught
+        pendingVerificationDeferred = null
+        val caughtErrors = consoleDeduplicator.snapshot().filter { it.severity == ConsoleSeverity.ERROR }
+        return PreviewVerificationResult(
+            readyState = "timeout",
+            domNodeCount = 0,
+            runtimeErrors = caughtErrors,
+            functionalCheckNotes = listOf("Preview verification timed out after 4.5s."),
+            passed = false
+        )
+    }
+
     fun receiveExternalCodeSnippet(code: String) {
         val clean = code.trim()
         val targetFile = when {
@@ -291,6 +443,13 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
         }
         val project = _uiState.value.selectedProject ?: return
         viewModelScope.launch {
+            val mismatch = WebCodeValidator.validateContentMatchesFilename(targetFile, clean)
+            if (mismatch != null) {
+                _uiState.update {
+                    it.copy(statusMessage = "Blocked mismatched snippet for $targetFile: ${mismatch.message}")
+                }
+                return@launch
+            }
             val existing = workspace.readFile(project, targetFile)
             _uiState.update {
                 it.copy(
@@ -317,26 +476,9 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                     },
                     files = bundle.files
                 )
-                val files = workspace.listProjectFiles(created)
-                val entry = files.firstOrNull { it.name == "main.py" }?.name
-                    ?: files.firstOrNull { it.name == "game.js" }?.name
-                    ?: files.firstOrNull()?.name
-                    ?: "index.html"
-                val text = workspace.readFile(created, entry)
-                val html = workspace.buildPreviewHtml(created)
-                val platform = inferTargetPlatform(created, files)
+                openProject(created)
                 _uiState.update {
                     it.copy(
-                        selectedProject = created,
-                        files = files,
-                        activeFileName = entry,
-                        editorText = text,
-                        previousEditorText = null,
-                        hasUnsavedChanges = false,
-                        previewHtml = html,
-                        previewNonce = it.previewNonce + 1,
-                        targetPlatform = platform,
-                        debugLogs = emptyList(),
                         activePane = StudioPane.PREVIEW,
                         statusMessage = "Created '${created.name}' (${bundle.files.keys.joinToString(", ")})!"
                     )
@@ -348,36 +490,142 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
         }
     }
 
+    /**
+     * Autonomous Diagnose -> Structured Tool Call / Patch -> Validate -> Live Preview Verification ->
+     * Delta Compare -> Commit or Rollback repair workflow using local Gemma 4 E4B.
+     */
+    fun runAutonomousAiFix(customTask: String? = null) {
+        val project = _uiState.value.selectedProject ?: return
+        val task = (customTask ?: _uiState.value.aiPrompt).trim()
+        if (task.isEmpty() || _uiState.value.isAiGenerating) return
+
+        activeRepairJob?.cancel()
+        activeRepairJob = viewModelScope.launch {
+            if (_uiState.value.hasUnsavedChanges) {
+                workspace.writeFile(project, _uiState.value.activeFileName, _uiState.value.editorText)
+            }
+
+            if (!ensureLocalModelReady()) return@launch
+
+            val settings = app.settingsStore.settingsFlow.first()
+            val retrieved = app.memoryRetriever.retrieveForQuery(
+                query = "coding html game ${project.name} $task",
+                maxResults = 4,
+                maxCharsBudget = 1000
+            )
+            val baselineErrors = consoleDeduplicator.snapshot().filter { it.severity != ConsoleSeverity.LOG }
+
+            _uiState.update {
+                it.copy(
+                    isAiGenerating = true,
+                    aiReply = "",
+                    aiExtractedCode = null,
+                    aiExtractedBundle = null,
+                    lastRepairReport = null,
+                    repairProgress = RepairProgressUpdate(1, 3, "Creating project checkpoint & diagnosing..."),
+                    activePane = StudioPane.AI_DEBUG
+                )
+            }
+
+            try {
+                val orchestrator = StudioRepairOrchestrator(
+                    workspace = workspace,
+                    inferenceClient = LocalEngineStudioInferenceClient(app.inferenceEngine, app.settingsStore)
+                )
+                val report = orchestrator.runAutonomousTask(
+                    project = project,
+                    task = task,
+                    activeFileName = _uiState.value.activeFileName,
+                    targetPlatformLabel = _uiState.value.targetPlatform.label,
+                    extraMemoryBlock = retrieved.formattedBlock,
+                    baselineRuntimeErrors = baselineErrors,
+                    maxContextChars = settings.maxContextChars,
+                    useCodingPreset = settings.codingPresetEnabled,
+                    maxIterations = 3,
+                    previewVerifier = { proj, previewBundle ->
+                        runWebViewVerificationForBundle(proj, previewBundle)
+                    },
+                    onProgress = { progress ->
+                        _uiState.update {
+                            it.copy(
+                                repairProgress = progress,
+                                aiReply = progress.streamingText.ifBlank { it.aiReply }
+                            )
+                        }
+                    }
+                )
+
+                val files = workspace.listProjectFiles(project)
+                val activeName = _uiState.value.activeFileName.takeIf { f -> files.any { it.name == f } }
+                    ?: files.firstOrNull()?.name ?: "index.html"
+                val editorContent = workspace.readFile(project, activeName)
+                val checkpoints = workspace.listCheckpoints(project)
+                val history = workspace.loadDebugHistory(project)
+                val bundle = workspace.buildPreviewHtmlWithSourceMap(project)
+
+                _uiState.update {
+                    it.copy(
+                        isAiGenerating = false,
+                        files = files,
+                        activeFileName = activeName,
+                        editorText = editorContent,
+                        hasUnsavedChanges = false,
+                        previewHtml = bundle.html,
+                        previewLineMappings = bundle.lineMappings,
+                        previewNonce = it.previewNonce + 1,
+                        validationReport = report.validationReport,
+                        lastVerification = report.verificationResult ?: it.lastVerification,
+                        checkpoints = checkpoints,
+                        debugHistory = history,
+                        repairProgress = null,
+                        lastRepairReport = report,
+                        aiReply = report.finalModelOutput.ifBlank { report.summary },
+                        statusMessage = "${report.outcomeStatus.label}: ${report.summary}"
+                    )
+                }
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                val files = workspace.listProjectFiles(project)
+                val editorContent = workspace.readFile(project, _uiState.value.activeFileName)
+                _uiState.update {
+                    it.copy(
+                        isAiGenerating = false,
+                        repairProgress = null,
+                        files = files,
+                        editorText = editorContent,
+                        hasUnsavedChanges = false,
+                        statusMessage = "AI repair cancelled; project checkpoint restored cleanly."
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Standard conversational coding/explain query (untruncated context, optional extracted code apply
+     * guarded by filename/syntax validation and checkpointing).
+     */
     fun askAiCodingAssistant(customTask: String? = null) {
         val project = _uiState.value.selectedProject ?: return
         val task = (customTask ?: _uiState.value.aiPrompt).trim()
         if (task.isEmpty() || _uiState.value.isAiGenerating) return
 
+        // If the task asks to fix bugs/errors, route through the full autonomous repair & verify loop!
+        val lower = task.lowercase()
+        if (lower.contains("fix") || lower.contains("bug") || lower.contains("error") || lower.contains("repair")) {
+            runAutonomousAiFix(task)
+            return
+        }
+
         viewModelScope.launch {
+            if (_uiState.value.hasUnsavedChanges) {
+                workspace.writeFile(project, _uiState.value.activeFileName, _uiState.value.editorText)
+            }
+            if (!ensureLocalModelReady()) return@launch
+
             val settings = app.settingsStore.settingsFlow.first()
-            if (app.inferenceEngine.metrics.value.phase != EnginePhase.READY) {
-                val path = app.modelManager.resolveModelPath(settings.activeModelId, settings.customModelPath)
-                if (path != null) {
-                    val name = app.modelManager.installedModels.value
-                        .firstOrNull { it.absolutePath == path }?.displayName ?: "Local Model"
-                    app.inferenceEngine.loadModel(path, name, settings.backendPref)
-                }
-            }
-
-            if (app.inferenceEngine.metrics.value.phase != EnginePhase.READY) {
-                _uiState.update {
-                    it.copy(
-                        aiReply = "No local LiteRT-LM model loaded. Import or download Gemma 4 E4B in Settings -> Model Manager for offline coding & debugging assistance."
-                    )
-                }
-                return@launch
-            }
-
-            val errorsText = _uiState.value.debugLogs
-                .filter { it.severity != ConsoleSeverity.LOG }
-                .takeLast(8)
-                .joinToString("\n") { "[${it.severity}] ${it.message} ${it.source}" }
-
+            val allFiles = workspace.readAllProjectFiles(project)
+            val validation = WebCodeValidator.validateProjectFiles(allFiles)
+            val history = workspace.loadDebugHistory(project)
             val retrieved = app.memoryRetriever.retrieveForQuery(
                 query = "coding html game ${project.name} $task",
                 maxResults = 4,
@@ -387,48 +635,32 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
             val targetPlatform = _uiState.value.targetPlatform
             val systemPrompt = buildString {
                 appendLine("You are PocketPal Coding & Game Studio Assistant running locally on Android.")
-                appendLine("NEVER say you cannot build, create, or test games or apps. Never rely on external URLs, CDNs, or external image files.")
+                appendLine("NEVER rely on external URLs, CDNs, or external image files.")
                 when (targetPlatform) {
-                    StudioTargetPlatform.HTML5_TOUCH -> {
-                        appendLine("Target: Self-contained HTML5 game (single-file exportable). Generate procedural maps (BSP/cellular-automata/noise) and procedural Canvas pixel/vector graphics + WebAudio SFX. Use `touch-action: none` and `pointerdown`/`pointermove`/`pointerup`.")
-                    }
-                    StudioTargetPlatform.RG35XXSP_HTML5 -> {
-                        appendLine("Target: Anbernic RG35XXSP 640x480 (4:3) self-contained HTML5 game. Generate procedural maps and Canvas pixel/tile art + WebAudio SFX with zero external assets. Bind Arrow keys, KeyZ/KeyX/KeyA/KeyS (A/B/Y/X), Enter (Start), Shift (Select), `navigator.getGamepads()`, AND touch buttons (`pointerdown`).")
-                    }
-                    StudioTargetPlatform.RG35XXSP_NATIVE -> {
-                        appendLine("Target: Standalone Native Anbernic RG35XXSP Linux app (Allwinner H700 ARM64, 1GB RAM, 640x480 4:3, muOS/Knulli/Stock OS). Output `launch.sh` (`#!/bin/sh` launching `python3`) and `main.py` (Pygame 640x480, 60fps, procedural maps & procedural surface pixel art, `pygame.joystick` D-pad/ABXY/Start/Select + keyboard fallback).")
-                    }
+                    StudioTargetPlatform.HTML5_TOUCH ->
+                        appendLine("Target: Self-contained HTML5 game. Use procedural maps/Canvas art + `touch-action: none` + `pointerdown`/`pointermove`/`pointerup`.")
+                    StudioTargetPlatform.RG35XXSP_HTML5 ->
+                        appendLine("Target: Anbernic RG35XXSP 640x480 (4:3) HTML5 game with Arrow keys, KeyZ/KeyX/KeyA/KeyS, Enter/Shift, gamepad API & touch buttons.")
+                    StudioTargetPlatform.RG35XXSP_NATIVE ->
+                        appendLine("Target: Standalone Native Anbernic RG35XXSP Linux app (`launch.sh` + `main.py` Pygame 640x480 + `pygame.joystick`).")
                 }
-                appendLine("Label each updated file clearly before its ``` code block (e.g., index.html, style.css, game.js or launch.sh, main.py) so the user can apply all files in one tap.")
+                appendLine("Label every file clearly before its ``` code block (index.html, style.css, game.js or launch.sh, main.py). Never put JS in index.html or HTML in game.js.")
                 if (retrieved.formattedBlock.isNotBlank()) {
                     appendLine()
                     appendLine(retrieved.formattedBlock)
                 }
             }
 
-            // Include all core files so AI can see HTML/CSS/JS together
-            val fileSummaries = buildString {
-                for (f in _uiState.value.files.take(4)) {
-                    val content = if (f.name == _uiState.value.activeFileName) {
-                        _uiState.value.editorText
-                    } else {
-                        workspace.readFile(project, f.name)
-                    }
-                    appendLine("--- ${f.name} ---")
-                    appendLine("```")
-                    appendLine(content.take(2200))
-                    appendLine("```")
-                }
-            }
-
-            val fullPrompt = buildString {
-                appendLine("Project: ${project.name} | Active file: ${_uiState.value.activeFileName}")
-                appendLine("Task: $task")
-                if (errorsText.isNotBlank()) {
-                    appendLine("\nRecent WebView Console Errors/Warnings:\n$errorsText")
-                }
-                appendLine("\nProject Files:\n$fileSummaries")
-            }
+            val fullContext = StudioContextBuilder.buildPromptContext(
+                projectName = project.name,
+                activeFileName = _uiState.value.activeFileName,
+                allFiles = allFiles,
+                deduplicatedErrors = consoleDeduplicator.snapshot(),
+                validationReport = validation,
+                history = history,
+                maxBudgetChars = settings.maxContextChars
+            )
+            val fullPrompt = "Project: ${project.name} | Active file: ${_uiState.value.activeFileName}\nTask: $task\n\n$fullContext"
 
             _uiState.update {
                 it.copy(
@@ -440,14 +672,13 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                 )
             }
 
-            val result = app.inferenceEngine.generateStreaming(
+            val client = LocalEngineStudioInferenceClient(app.inferenceEngine, app.settingsStore)
+            val result = client.generate(
                 systemInstruction = systemPrompt,
-                historyMessages = emptyList(),
+                historyTurns = emptyList(),
                 userPrompt = fullPrompt,
-                settings = settings,
-                onChunk = { partial ->
-                    _uiState.update { it.copy(aiReply = partial) }
-                }
+                useCodingPreset = settings.codingPresetEnabled,
+                onChunk = { partial -> _uiState.update { it.copy(aiReply = partial) } }
             )
 
             val finalText = result.text.ifBlank { result.error ?: "(Stopped)" }
@@ -469,49 +700,109 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
     fun applyAiExtractedCode() {
         val project = _uiState.value.selectedProject ?: return
         val bundle = _uiState.value.aiExtractedBundle
-        if (bundle != null && bundle.files.size > 1) {
-            viewModelScope.launch {
-                val activeBackup = _uiState.value.editorText
-                workspace.writeMultipleFiles(project, bundle.files)
+        val candidateFiles: Map<String, String> = if (bundle != null && bundle.files.isNotEmpty()) {
+            bundle.files
+        } else {
+            val single = _uiState.value.aiExtractedCode ?: return
+            mapOf(_uiState.value.activeFileName to single)
+        }
+
+        viewModelScope.launch {
+            val backupText = _uiState.value.editorText
+            val txResult = workspace.applyTransactionalChanges(
+                project = project,
+                updatedFiles = candidateFiles,
+                checkpointReason = "Manual AI Apply (${candidateFiles.keys.joinToString(",")})"
+            )
+
+            txResult.onFailure { err ->
+                _uiState.update {
+                    it.copy(statusMessage = "Rejected AI code (checkpoint unchanged): ${err.message}")
+                }
+            }.onSuccess { checkpoint ->
                 val files = workspace.listProjectFiles(project)
-                val activeName = if (_uiState.value.activeFileName in bundle.files) {
+                val activeName = if (_uiState.value.activeFileName in candidateFiles) {
                     _uiState.value.activeFileName
                 } else {
-                    bundle.files.keys.first()
+                    candidateFiles.keys.first()
                 }
                 val newText = workspace.readFile(project, activeName)
-                val html = workspace.buildPreviewHtml(project)
+                val allContents = workspace.readAllProjectFiles(project)
+                val validation = WebCodeValidator.validateProjectFiles(allContents)
+                val previewBundle = workspace.buildPreviewHtmlWithSourceMap(project)
+                val checkpoints = workspace.listCheckpoints(project)
+
+                val verification = if (_uiState.value.targetPlatform != StudioTargetPlatform.RG35XXSP_NATIVE) {
+                    runWebViewVerificationForBundle(project, previewBundle)
+                } else null
+
+                val statusMsg = when {
+                    verification != null && verification.passed ->
+                        "Applied ${candidateFiles.keys.joinToString(", ")} & verified in Preview (0 errors)!"
+                    verification != null ->
+                        "Applied code (checkpoint ${checkpoint.id}), but Preview reported ${verification.runtimeErrors.size} error(s)."
+                    else ->
+                        "Applied ${candidateFiles.keys.joinToString(", ")} (Static OK; native runtime untested on Android)."
+                }
+
                 _uiState.update {
                     it.copy(
                         files = files,
                         activeFileName = activeName,
-                        previousEditorText = activeBackup,
+                        previousEditorText = backupText,
                         editorText = newText,
                         hasUnsavedChanges = false,
-                        previewHtml = html,
-                        previewNonce = it.previewNonce + 1,
-                        debugLogs = emptyList(),
+                        previewHtml = previewBundle.html,
+                        previewLineMappings = previewBundle.lineMappings,
+                        validationReport = validation,
+                        lastVerification = verification,
+                        checkpoints = checkpoints,
                         activePane = StudioPane.PREVIEW,
-                        statusMessage = "Updated ${bundle.files.keys.joinToString(", ")} and launched Preview!"
+                        statusMessage = statusMsg
                     )
                 }
             }
-            return
         }
+    }
 
-        val code = _uiState.value.aiExtractedCode ?: return
-        _uiState.update {
-            it.copy(
-                previousEditorText = it.editorText,
-                editorText = code,
-                hasUnsavedChanges = true,
-                activePane = StudioPane.CODE,
-                statusMessage = "Applied AI code to ${it.activeFileName}. Tap Preview to test!"
-            )
+    fun rollbackToCheckpoint(checkpointId: String) {
+        val project = _uiState.value.selectedProject ?: return
+        viewModelScope.launch {
+            val ok = workspace.rollbackToCheckpoint(project, checkpointId)
+            if (ok) {
+                val files = workspace.listProjectFiles(project)
+                val activeName = _uiState.value.activeFileName.takeIf { f -> files.any { it.name == f } }
+                    ?: files.firstOrNull()?.name ?: "index.html"
+                val editorContent = workspace.readFile(project, activeName)
+                val allContents = workspace.readAllProjectFiles(project)
+                val validation = WebCodeValidator.validateProjectFiles(allContents)
+                val bundle = workspace.buildPreviewHtmlWithSourceMap(project)
+                consoleDeduplicator.clear()
+                _uiState.update {
+                    it.copy(
+                        files = files,
+                        activeFileName = activeName,
+                        editorText = editorContent,
+                        previousEditorText = null,
+                        hasUnsavedChanges = false,
+                        previewHtml = bundle.html,
+                        previewLineMappings = bundle.lineMappings,
+                        previewNonce = it.previewNonce + 1,
+                        debugLogs = emptyList(),
+                        validationReport = validation,
+                        statusMessage = "Rolled back project to checkpoint $checkpointId."
+                    )
+                }
+            }
         }
     }
 
     fun undoLastAiApply() {
+        val latestCheckpoint = _uiState.value.checkpoints.firstOrNull()
+        if (latestCheckpoint != null) {
+            rollbackToCheckpoint(latestCheckpoint.id)
+            return
+        }
         val prev = _uiState.value.previousEditorText ?: return
         _uiState.update {
             it.copy(
@@ -524,7 +815,100 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
     }
 
     fun stopAiCodingAssistant() {
+        activeRepairJob?.cancel()
         app.inferenceEngine.cancelActiveGeneration()
+    }
+
+    /**
+     * Executes genuine local Gemma 4 E4B deliberate-bug repair scenarios using real WebView verification.
+     */
+    fun runGemmaSelfTestSuite() {
+        if (_uiState.value.isRunningSelfTest || _uiState.value.isAiGenerating) return
+        activeSelfTestJob?.cancel()
+        activeSelfTestJob = viewModelScope.launch {
+            if (!ensureLocalModelReady()) {
+                _uiState.update {
+                    it.copy(
+                        isRunningSelfTest = false,
+                        selfTestStatus = "No local Gemma 4 E4B model loaded.",
+                        selfTestResults = listOf(
+                            SelfTestScenarioResult(
+                                name = "Model Prerequisite Check",
+                                description = "Verify actual local Gemma 4 E4B model is loaded (no simulated AI).",
+                                passed = false,
+                                outcomeStatus = RepairOutcomeStatus.BLOCKED_OR_FAILED,
+                                preErrorsCount = 0,
+                                postErrorsCount = 0,
+                                details = "Blocker: Import or download Gemma 4 E4B in Settings -> Model Manager first."
+                            )
+                        )
+                    )
+                }
+                return@launch
+            }
+
+            val settings = app.settingsStore.settingsFlow.first()
+            _uiState.update {
+                it.copy(
+                    isRunningSelfTest = true,
+                    selfTestStatus = "Starting deliberate-bug suite with ${app.inferenceEngine.metrics.value.loadedModelName}...",
+                    selfTestResults = emptyList()
+                )
+            }
+
+            val runner = GemmaRepairSelfTestRunner(
+                workspace = workspace,
+                inferenceClient = LocalEngineStudioInferenceClient(app.inferenceEngine, app.settingsStore)
+            )
+            val results = runner.runDeliberateBugSuite(
+                useCodingPreset = settings.codingPresetEnabled,
+                previewVerifier = { proj, bundle -> runWebViewVerificationForBundle(proj, bundle) },
+                onScenarioProgress = { msg -> _uiState.update { it.copy(selfTestStatus = msg) } }
+            )
+
+            // Restore selected project's preview cleanly after temp test projects finish
+            _uiState.value.selectedProject?.let { openProject(it) }
+
+            val passedCount = results.count { it.passed }
+            _uiState.update {
+                it.copy(
+                    isRunningSelfTest = false,
+                    selfTestStatus = "Completed: $passedCount / ${results.size} deliberate-bug scenario(s) verified fixed.",
+                    selfTestResults = results
+                )
+            }
+        }
+    }
+
+    fun cancelSelfTestSuite() {
+        activeSelfTestJob?.cancel()
+        app.inferenceEngine.cancelActiveGeneration()
+        _uiState.update { it.copy(isRunningSelfTest = false, selfTestStatus = "Self-test cancelled.") }
+    }
+
+    fun exportErrorLogTextToUri(uri: Uri) {
+        val project = _uiState.value.selectedProject ?: return
+        viewModelScope.launch {
+            val settings = app.settingsStore.settingsFlow.first()
+            val allFiles = workspace.readAllProjectFiles(project)
+            val validation = WebCodeValidator.validateProjectFiles(allFiles)
+            val history = workspace.loadDebugHistory(project)
+            val logText = ErrorLogFormatter.buildErrorLogText(
+                projectName = project.name,
+                targetPlatformLabel = _uiState.value.targetPlatform.label,
+                logs = consoleDeduplicator.snapshot(),
+                validationReport = validation,
+                lastVerification = _uiState.value.lastVerification,
+                history = history,
+                includeSensitiveLogs = settings.includeSensitiveLogs
+            )
+            val res = app.backupManager.writeToUri(uri, logText)
+            _uiState.update {
+                it.copy(
+                    statusMessage = if (res.isSuccess) "Exported error_log.txt for ${project.name}" else "Log export failed: ${res.exceptionOrNull()?.message}"
+                )
+            }
+        }
     }
 
     fun exportStandaloneHtmlToUri(uri: Uri) {
@@ -549,11 +933,17 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
             if (_uiState.value.hasUnsavedChanges) {
                 workspace.writeFile(project, _uiState.value.activeFileName, _uiState.value.editorText)
             }
-            val zipBytes = workspace.exportProjectZipBytes(project)
+            val settings = app.settingsStore.settingsFlow.first()
+            val zipBytes = workspace.exportProjectZipBytes(
+                project = project,
+                liveLogs = consoleDeduplicator.snapshot(),
+                lastVerification = _uiState.value.lastVerification,
+                includeSensitiveLogs = settings.includeSensitiveLogs
+            )
             val res = app.backupManager.writeBytesToUri(uri, zipBytes)
             _uiState.update {
                 it.copy(
-                    statusMessage = if (res.isSuccess) "Exported ${project.name}.zip bundle (LF line endings preserved for RG35XXSP)" else "ZIP export failed: ${res.exceptionOrNull()?.message}"
+                    statusMessage = if (res.isSuccess) "Exported ${project.name}.zip (source + logs/error_log.txt + repair_history.json)" else "ZIP export failed: ${res.exceptionOrNull()?.message}"
                 )
             }
         }
@@ -561,5 +951,46 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
 
     fun dismissStatus() {
         _uiState.update { it.copy(statusMessage = null) }
+    }
+
+    private suspend fun ensureLocalModelReady(): Boolean {
+        val settings = app.settingsStore.settingsFlow.first()
+        if (app.inferenceEngine.metrics.value.phase != EnginePhase.READY) {
+            val path = app.modelManager.resolveModelPath(settings.activeModelId, settings.customModelPath)
+            if (path != null) {
+                val name = app.modelManager.installedModels.value
+                    .firstOrNull { it.absolutePath == path }?.displayName ?: "Local Model"
+                app.inferenceEngine.loadModel(path, name, settings.backendPref)
+            }
+        }
+        if (app.inferenceEngine.metrics.value.phase != EnginePhase.READY) {
+            _uiState.update {
+                it.copy(
+                    aiReply = "No local LiteRT-LM model loaded. Import or download Gemma 4 E4B in Settings -> Model Manager for offline coding & debugging assistance."
+                )
+            }
+            return false
+        }
+        return true
+    }
+
+    private fun parseSmokeJson(raw: String?): PreviewVerificationResult {
+        if (raw.isNullOrBlank() || raw == "null") {
+            return PreviewVerificationResult(readyState = "unreadable", passed = false)
+        }
+        val cleanJson = if (raw.startsWith("\"") && raw.endsWith("\"")) {
+            JSONObject("{\"v\":$raw}").optString("v", raw)
+        } else raw
+        return runCatching {
+            val obj = JSONObject(cleanJson)
+            PreviewVerificationResult(
+                readyState = obj.optString("readyState", "unknown"),
+                domNodeCount = obj.optInt("domNodeCount", 0),
+                canvasCount = obj.optInt("canvasCount", 0),
+                nonZeroCanvasCount = obj.optInt("nonZeroCanvasCount", 0),
+                context2dOk = obj.optBoolean("context2dOk", true),
+                frameTickOk = obj.optBoolean("frameTickOk", false)
+            )
+        }.getOrDefault(PreviewVerificationResult(readyState = "parse_error", passed = false))
     }
 }

@@ -51,11 +51,18 @@ data class EngineMetrics(
     val recentLogs: List<String> = emptyList()
 )
 
+data class GenerationOptions(
+    val useCodingPreset: Boolean = false,
+    val maxOutputChars: Int = 14_000,
+    val enableRepetitionGuard: Boolean = true
+)
+
 data class GenerationResult(
     val text: String,
     val ttftMs: Long,
     val tokensPerSec: Float,
     val cancelled: Boolean = false,
+    val abortedReason: String? = null,
     val error: String? = null
 )
 
@@ -183,6 +190,7 @@ class LocalInferenceEngine(private val context: Context) {
         historyMessages: List<Pair<String, String>>,
         userPrompt: String,
         settings: AppSettings,
+        options: GenerationOptions = GenerationOptions(),
         onChunk: suspend (String) -> Unit
     ): GenerationResult = withContext(dispatcher) {
         mutex.withLock {
@@ -203,6 +211,24 @@ class LocalInferenceEngine(private val context: Context) {
             var firstTokenMs = 0L
             var chunkCount = 0
             val accumulated = StringBuilder()
+            val guard = RepetitionGuard(maxOutputChars = options.maxOutputChars)
+            var abortReason: String? = null
+
+            val effectiveTemp = if (options.useCodingPreset && settings.codingPresetEnabled) {
+                settings.codingTemperature.toDouble()
+            } else {
+                settings.temperature.toDouble()
+            }
+            val effectiveTopK = if (options.useCodingPreset && settings.codingPresetEnabled) {
+                settings.codingTopK
+            } else {
+                settings.topK
+            }
+            val effectiveTopP = if (options.useCodingPreset && settings.codingPresetEnabled) {
+                settings.codingTopP.toDouble()
+            } else {
+                settings.topP.toDouble()
+            }
 
             try {
                 // Recreate conversation cleanly with budgeted system instruction + recent history
@@ -220,9 +246,9 @@ class LocalInferenceEngine(private val context: Context) {
                     systemInstruction = Contents.of(systemInstruction),
                     initialMessages = initialHistory,
                     samplerConfig = SamplerConfig(
-                        topK = settings.topK,
-                        topP = settings.topP.toDouble(),
-                        temperature = settings.temperature.toDouble()
+                        topK = effectiveTopK,
+                        topP = effectiveTopP,
+                        temperature = effectiveTemp
                     )
                 )
 
@@ -230,23 +256,36 @@ class LocalInferenceEngine(private val context: Context) {
                 conversation = activeConv
                 activeSystemInstruction = systemInstruction
 
-                activeConv.sendMessageAsync(userPrompt).collect { chunk ->
-                    val piece = chunk.toString()
-                    if (piece.isNotEmpty()) {
-                        if (firstTokenMs == 0L) {
-                            firstTokenMs = System.currentTimeMillis() - startMs
+                try {
+                    activeConv.sendMessageAsync(userPrompt).collect { chunk ->
+                        val piece = chunk.toString()
+                        if (piece.isNotEmpty()) {
+                            if (firstTokenMs == 0L) {
+                                firstTokenMs = System.currentTimeMillis() - startMs
+                            }
+                            chunkCount++
+                            accumulated.append(piece)
+                            if (options.enableRepetitionGuard) {
+                                val verdict = guard.check(accumulated.toString())
+                                if (verdict.shouldAbort) {
+                                    abortReason = verdict.reason
+                                    runCatching { activeConv.cancelProcess() }
+                                    throw GuardAbortException(verdict.reason ?: "Generation halted by guard")
+                                }
+                            }
+                            onChunk(accumulated.toString())
                         }
-                        chunkCount++
-                        accumulated.append(piece)
-                        onChunk(accumulated.toString())
                     }
+                } catch (_: GuardAbortException) {
+                    appendLog("Aborted generation: ${abortReason ?: "guard triggered"}")
                 }
 
                 val totalDecodeMs = (System.currentTimeMillis() - startMs - firstTokenMs).coerceAtLeast(1L)
                 val approxTokens = (accumulated.length / 4.0f).coerceAtLeast(chunkCount.toFloat())
                 val tps = (approxTokens * 1000f) / totalDecodeMs.toFloat()
 
-                appendLog("Generated ~${approxTokens.toInt()} tok | TTFT ${firstTokenMs}ms | ${"%.1f".format(tps)} tok/s")
+                val presetTag = if (options.useCodingPreset && settings.codingPresetEnabled) "coding(${"%.2f".format(effectiveTemp)})" else "chat(${"%.2f".format(effectiveTemp)})"
+                appendLog("Generated ~${approxTokens.toInt()} tok [$presetTag] | TTFT ${firstTokenMs}ms | ${"%.1f".format(tps)} tok/s")
                 _metrics.update {
                     readMemorySnapshot(it).copy(
                         phase = EnginePhase.READY,
@@ -259,7 +298,8 @@ class LocalInferenceEngine(private val context: Context) {
                 GenerationResult(
                     text = accumulated.toString(),
                     ttftMs = firstTokenMs,
-                    tokensPerSec = tps
+                    tokensPerSec = tps,
+                    abortedReason = abortReason
                 )
             } catch (e: CancellationException) {
                 runCatching { conversation?.cancelProcess() }
@@ -291,6 +331,8 @@ class LocalInferenceEngine(private val context: Context) {
             }
         }
     }
+
+    private class GuardAbortException(message: String) : RuntimeException(message)
 
     fun cancelActiveGeneration() {
         engineScope.launch {

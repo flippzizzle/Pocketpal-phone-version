@@ -5,11 +5,14 @@ import com.example.data.db.CodingProjectEntity
 import com.example.data.db.ProjectDao
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 
 enum class ProjectTemplate(val label: String, val description: String) {
     RG35XXSP_PROCEDURAL_HTML("RG35XXSP Procedural Dungeon (HTML5)", "Self-contained 640x480 procedural HTML5 dungeon with canvas pixel sprites, WebAudio SFX & D-pad/ABXY controls."),
@@ -31,6 +34,12 @@ class ProjectWorkspaceManager(
     private val context: Context,
     private val projectDao: ProjectDao
 ) {
+    companion object {
+        private const val DEBUG_HISTORY_FILE = ".pocketpal_debug_history.json"
+        private const val CHECKPOINTS_DIR = ".pocketpal_checkpoints"
+        private const val MAX_CHECKPOINTS_PER_PROJECT = 15
+    }
+
     val projectsRoot: File = File(context.filesDir, "projects").apply { mkdirs() }
 
     val projectsFlow: Flow<List<CodingProjectEntity>> = projectDao.observeProjects()
@@ -98,12 +107,13 @@ class ProjectWorkspaceManager(
 
         for ((fileName, content) in normalizedFiles) {
             val safeName = fileName.trim().substringAfterLast('/').ifEmpty { "file.txt" }
+            if (!WebCodeValidator.isValidSafeFileName(safeName)) continue
             val normalizedText = if (safeName.endsWith(".sh") || safeName.endsWith(".py")) {
                 content.replace("\r\n", "\n")
             } else {
                 content
             }
-            File(dir, safeName).writeText(normalizedText)
+            writeAtomicText(File(dir, safeName), normalizedText)
         }
 
         val entryFile = when {
@@ -136,14 +146,286 @@ class ProjectWorkspaceManager(
             } else {
                 content
             }
-            file.writeText(normalizedText)
+            writeAtomicText(file, normalizedText)
         }
         projectDao.update(project.copy(updatedAt = System.currentTimeMillis()))
     }
 
-    suspend fun exportProjectZipBytes(project: CodingProjectEntity): ByteArray = withContext(Dispatchers.IO) {
+    /**
+     * Validates candidate files, creates a complete project checkpoint first,
+     * and commits the file updates atomically.
+     */
+    suspend fun applyTransactionalChanges(
+        project: CodingProjectEntity,
+        updatedFiles: Map<String, String>,
+        checkpointReason: String
+    ): Result<ProjectCheckpoint> = withContext(Dispatchers.IO) {
+        val currentMap = readAllProjectFiles(project).toMutableMap()
+        updatedFiles.forEach { (name, content) ->
+            if (!WebCodeValidator.isValidSafeFileName(name)) {
+                return@withContext Result.failure(IllegalArgumentException("Invalid or unsafe filename '$name'."))
+            }
+            WebCodeValidator.validateContentMatchesFilename(name, content)?.let { issue ->
+                return@withContext Result.failure(IllegalArgumentException("${issue.fileName}: ${issue.message}"))
+            }
+            currentMap[name] = content
+        }
+        val report = WebCodeValidator.validateProjectFiles(currentMap)
+        if (!report.isValid) {
+            return@withContext Result.failure(IllegalStateException(report.summaryText()))
+        }
+
+        val checkpoint = createCheckpoint(project, checkpointReason)
+        writeMultipleFiles(project, updatedFiles)
+        Result.success(checkpoint)
+    }
+
+    suspend fun createCheckpoint(project: CodingProjectEntity, reason: String): ProjectCheckpoint = withContext(Dispatchers.IO) {
+        val currentFiles = readAllProjectFiles(project)
+        val cpId = "cp_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
+        val now = System.currentTimeMillis()
+        val cpDir = File(File(projectsRoot, project.rootDirName), "$CHECKPOINTS_DIR/$cpId").apply { mkdirs() }
+
+        val meta = JSONObject().apply {
+            put("id", cpId)
+            put("createdAt", now)
+            put("reason", reason)
+            val filesObj = JSONObject()
+            currentFiles.forEach { (name, text) -> filesObj.put(name, text) }
+            put("files", filesObj)
+        }
+        writeAtomicText(File(cpDir, "snapshot.json"), meta.toString())
+        pruneOldCheckpoints(project)
+
+        ProjectCheckpoint(
+            id = cpId,
+            createdAt = now,
+            reason = reason,
+            fileCount = currentFiles.size,
+            files = currentFiles
+        )
+    }
+
+    suspend fun listCheckpoints(project: CodingProjectEntity): List<ProjectCheckpoint> = withContext(Dispatchers.IO) {
+        val root = File(File(projectsRoot, project.rootDirName), CHECKPOINTS_DIR)
+        if (!root.exists()) return@withContext emptyList()
+        root.listFiles { f -> f.isDirectory }
+            ?.mapNotNull { dir ->
+                val snap = File(dir, "snapshot.json")
+                if (!snap.exists()) null else runCatching {
+                    val obj = JSONObject(snap.readText())
+                    val filesObj = obj.optJSONObject("files") ?: JSONObject()
+                    val map = linkedMapOf<String, String>()
+                    filesObj.keys().forEach { k -> map[k] = filesObj.getString(k) }
+                    ProjectCheckpoint(
+                        id = obj.getString("id"),
+                        createdAt = obj.getLong("createdAt"),
+                        reason = obj.optString("reason", "Checkpoint"),
+                        fileCount = map.size,
+                        files = map
+                    )
+                }.getOrNull()
+            }
+            ?.sortedByDescending { it.createdAt }
+            ?: emptyList()
+    }
+
+    suspend fun rollbackToCheckpoint(project: CodingProjectEntity, checkpointId: String): Boolean = withContext(Dispatchers.IO) {
+        val cp = listCheckpoints(project).firstOrNull { it.id == checkpointId } ?: return@withContext false
+        val projectDir = File(projectsRoot, project.rootDirName)
+        if (!projectDir.exists()) return@withContext false
+
+        // Remove any source files created after the checkpoint
+        projectDir.listFiles()?.forEach { f ->
+            if (f.isFile && !f.name.startsWith(".") && f.name !in cp.files.keys) {
+                f.delete()
+            }
+        }
+        // Restore every file from checkpoint snapshot atomically
+        cp.files.forEach { (name, content) ->
+            val target = safeResolve(project, name) ?: return@forEach
+            writeAtomicText(target, content)
+        }
+        projectDao.update(project.copy(updatedAt = System.currentTimeMillis()))
+        true
+    }
+
+    private fun pruneOldCheckpoints(project: CodingProjectEntity) {
+        val root = File(File(projectsRoot, project.rootDirName), CHECKPOINTS_DIR)
+        val dirs = root.listFiles { f -> f.isDirectory }?.sortedByDescending { it.lastModified() } ?: return
+        if (dirs.size > MAX_CHECKPOINTS_PER_PROJECT) {
+            dirs.drop(MAX_CHECKPOINTS_PER_PROJECT).forEach { it.deleteRecursively() }
+        }
+    }
+
+    suspend fun loadDebugHistory(project: CodingProjectEntity): PersistentDebugHistory = withContext(Dispatchers.IO) {
+        val histFile = File(File(projectsRoot, project.rootDirName), DEBUG_HISTORY_FILE)
+        if (!histFile.exists()) return@withContext PersistentDebugHistory(projectId = project.id)
+        runCatching {
+            val root = JSONObject(histFile.readText())
+            val errArr = root.optJSONArray("errorHistory") ?: JSONArray()
+            val errors = buildList {
+                for (i in 0 until errArr.length()) {
+                    val o = errArr.getJSONObject(i)
+                    add(
+                        PersistentErrorRecord(
+                            signature = o.getString("signature"),
+                            mappedFile = o.optString("mappedFile", ""),
+                            mappedLine = if (o.has("mappedLine") && !o.isNull("mappedLine")) o.getInt("mappedLine") else null,
+                            message = o.getString("message"),
+                            firstSeenAt = o.getLong("firstSeenAt"),
+                            lastSeenAt = o.getLong("lastSeenAt"),
+                            totalOccurrences = o.optInt("totalOccurrences", 1),
+                            resolved = o.optBoolean("resolved", false)
+                        )
+                    )
+                }
+            }
+            val attArr = root.optJSONArray("repairAttempts") ?: JSONArray()
+            val attempts = buildList {
+                for (i in 0 until attArr.length()) {
+                    val o = attArr.getJSONObject(i)
+                    val tools = jsonArrayToList(o.optJSONArray("toolsExecuted"))
+                    val pre = jsonArrayToList(o.optJSONArray("preErrorSignatures"))
+                    val post = jsonArrayToList(o.optJSONArray("postErrorSignatures"))
+                    val status = runCatching { RepairOutcomeStatus.valueOf(o.getString("status")) }
+                        .getOrDefault(RepairOutcomeStatus.BLOCKED_OR_FAILED)
+                    add(
+                        RepairAttemptRecord(
+                            id = o.getString("id"),
+                            timestamp = o.getLong("timestamp"),
+                            prompt = o.optString("prompt", ""),
+                            iterationCount = o.optInt("iterationCount", 1),
+                            toolsExecuted = tools,
+                            preErrorSignatures = pre,
+                            postErrorSignatures = post,
+                            status = status,
+                            checkpointId = o.optString("checkpointId", ""),
+                            summary = o.optString("summary", "")
+                        )
+                    )
+                }
+            }
+            PersistentDebugHistory(projectId = project.id, errorHistory = errors, repairAttempts = attempts)
+        }.getOrDefault(PersistentDebugHistory(projectId = project.id))
+    }
+
+    suspend fun saveDebugHistory(project: CodingProjectEntity, history: PersistentDebugHistory) = withContext(Dispatchers.IO) {
+        val histFile = File(File(projectsRoot, project.rootDirName), DEBUG_HISTORY_FILE)
+        val json = JSONObject().apply {
+            put("projectId", project.id)
+            put("errorHistory", JSONArray().apply {
+                history.errorHistory.takeLast(80).forEach { e ->
+                    put(JSONObject().apply {
+                        put("signature", e.signature)
+                        put("mappedFile", e.mappedFile)
+                        put("mappedLine", e.mappedLine)
+                        put("message", e.message)
+                        put("firstSeenAt", e.firstSeenAt)
+                        put("lastSeenAt", e.lastSeenAt)
+                        put("totalOccurrences", e.totalOccurrences)
+                        put("resolved", e.resolved)
+                    })
+                }
+            })
+            put("repairAttempts", JSONArray().apply {
+                history.repairAttempts.takeLast(40).forEach { a ->
+                    put(JSONObject().apply {
+                        put("id", a.id)
+                        put("timestamp", a.timestamp)
+                        put("prompt", a.prompt)
+                        put("iterationCount", a.iterationCount)
+                        put("toolsExecuted", JSONArray(a.toolsExecuted))
+                        put("preErrorSignatures", JSONArray(a.preErrorSignatures))
+                        put("postErrorSignatures", JSONArray(a.postErrorSignatures))
+                        put("status", a.status.name)
+                        put("checkpointId", a.checkpointId)
+                        put("summary", a.summary)
+                    })
+                }
+            })
+        }
+        writeAtomicText(histFile, json.toString(2))
+    }
+
+    suspend fun recordRepairAttempt(
+        project: CodingProjectEntity,
+        attempt: RepairAttemptRecord,
+        observedErrors: List<DeduplicatedLogEntry>
+    ): PersistentDebugHistory = withContext(Dispatchers.IO) {
+        val current = loadDebugHistory(project)
+        val bySig = current.errorHistory.associateBy { it.signature }.toMutableMap()
+        val now = System.currentTimeMillis()
+        val activeAfterSigs = attempt.postErrorSignatures.toSet()
+
+        // Mark previously active errors as resolved if fixed
+        if (attempt.status == RepairOutcomeStatus.VERIFIED_FIXED) {
+            bySig.keys.toList().forEach { sig ->
+                bySig[sig]?.let { rec -> bySig[sig] = rec.copy(resolved = true) }
+            }
+        } else {
+            bySig.keys.toList().forEach { sig ->
+                if (sig !in activeAfterSigs && attempt.preErrorSignatures.contains(sig)) {
+                    bySig[sig]?.let { rec -> bySig[sig] = rec.copy(resolved = true) }
+                }
+            }
+        }
+
+        observedErrors.filter { it.severity == ConsoleSeverity.ERROR }.forEach { log ->
+            val prev = bySig[log.signature]
+            bySig[log.signature] = if (prev != null) {
+                prev.copy(
+                    lastSeenAt = now,
+                    totalOccurrences = prev.totalOccurrences + log.occurrenceCount,
+                    resolved = log.signature !in activeAfterSigs && attempt.status == RepairOutcomeStatus.VERIFIED_FIXED
+                )
+            } else {
+                PersistentErrorRecord(
+                    signature = log.signature,
+                    mappedFile = log.mappedFile,
+                    mappedLine = log.mappedLine,
+                    message = log.message,
+                    firstSeenAt = now,
+                    lastSeenAt = now,
+                    totalOccurrences = log.occurrenceCount,
+                    resolved = attempt.status == RepairOutcomeStatus.VERIFIED_FIXED
+                )
+            }
+        }
+
+        val updated = current.copy(
+            errorHistory = bySig.values.sortedBy { it.firstSeenAt }.takeLast(80),
+            repairAttempts = (current.repairAttempts + attempt).takeLast(40)
+        )
+        saveDebugHistory(project, updated)
+        updated
+    }
+
+    suspend fun exportProjectZipBytes(project: CodingProjectEntity): ByteArray =
+        exportProjectZipBytes(project, liveLogs = emptyList(), lastVerification = null, includeSensitiveLogs = false)
+
+    suspend fun exportProjectZipBytes(
+        project: CodingProjectEntity,
+        liveLogs: List<DeduplicatedLogEntry>,
+        lastVerification: PreviewVerificationResult? = null,
+        includeSensitiveLogs: Boolean = false
+    ): ByteArray = withContext(Dispatchers.IO) {
         val slug = project.name.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').ifEmpty { "pocketpal_app" }
         val files = listProjectFiles(project)
+        val allFileContents = readAllProjectFiles(project)
+        val validationReport = WebCodeValidator.validateProjectFiles(allFileContents)
+        val history = loadDebugHistory(project)
+        val errorLogText = ErrorLogFormatter.buildErrorLogText(
+            projectName = project.name,
+            targetPlatformLabel = project.templateType,
+            logs = liveLogs,
+            validationReport = validationReport,
+            lastVerification = lastVerification,
+            history = history,
+            includeSensitiveLogs = includeSensitiveLogs
+        )
+        val histFile = File(File(projectsRoot, project.rootDirName), DEBUG_HISTORY_FILE)
+
         val baos = ByteArrayOutputStream()
         ZipOutputStream(baos).use { zip ->
             for (item in files) {
@@ -158,6 +440,16 @@ class ProjectWorkspaceManager(
                 zip.write(outText.toByteArray(Charsets.UTF_8))
                 zip.closeEntry()
             }
+
+            // Include downloadable Studio error log & repair history inside logs/
+            zip.putNextEntry(ZipEntry("$slug/logs/error_log.txt"))
+            zip.write(errorLogText.toByteArray(Charsets.UTF_8))
+            zip.closeEntry()
+
+            zip.putNextEntry(ZipEntry("$slug/logs/repair_history.json"))
+            val histBytes = if (histFile.exists()) histFile.readBytes() else "{\"repairAttempts\":[],\"errorHistory\":[]}".toByteArray(Charsets.UTF_8)
+            zip.write(histBytes)
+            zip.closeEntry()
         }
         baos.toByteArray()
     }
@@ -170,11 +462,20 @@ class ProjectWorkspaceManager(
     suspend fun listProjectFiles(project: CodingProjectEntity): List<ProjectFileItem> = withContext(Dispatchers.IO) {
         val dir = File(projectsRoot, project.rootDirName)
         if (!dir.exists()) return@withContext emptyList()
-        dir.listFiles()?.filter { it.isFile }?.sortedWith(
+        dir.listFiles()?.filter { it.isFile && !it.name.startsWith(".") }?.sortedWith(
             compareBy<File> { it.name != "index.html" }.thenBy { it.name }
         )?.map {
             ProjectFileItem(it.name, it.absolutePath, it.length())
         } ?: emptyList()
+    }
+
+    suspend fun readAllProjectFiles(project: CodingProjectEntity): Map<String, String> = withContext(Dispatchers.IO) {
+        val items = listProjectFiles(project)
+        val result = linkedMapOf<String, String>()
+        items.forEach { item ->
+            result[item.name] = File(item.absolutePath).readText()
+        }
+        result
     }
 
     suspend fun readFile(project: CodingProjectEntity, fileName: String): String = withContext(Dispatchers.IO) {
@@ -185,7 +486,7 @@ class ProjectWorkspaceManager(
     suspend fun writeFile(project: CodingProjectEntity, fileName: String, content: String): Boolean = withContext(Dispatchers.IO) {
         val file = safeResolve(project, fileName) ?: return@withContext false
         file.parentFile?.mkdirs()
-        file.writeText(content)
+        writeAtomicText(file, content)
         projectDao.update(project.copy(updatedAt = System.currentTimeMillis()))
         true
     }
@@ -198,77 +499,245 @@ class ProjectWorkspaceManager(
         ok
     }
 
-    /**
-     * Produces a self-contained HTML document combining index.html + inline local CSS/JS
-     * and an optional non-intrusive debug console bridge for WebView preview.
-     */
     suspend fun buildPreviewHtml(project: CodingProjectEntity, injectDebugBridge: Boolean = true): String =
-        withContext(Dispatchers.IO) {
-            val dir = File(projectsRoot, project.rootDirName)
-            val indexFile = File(dir, "index.html")
-            if (!indexFile.exists()) {
-                return@withContext buildNativeInspectorHtml(project, dir)
-            }
-            var html = indexFile.readText()
+        buildPreviewHtmlWithSourceMap(project, injectDebugBridge).html
 
-            // Inline relative <link href="..."> and <script src="..."> cleanly from the project directory
-            val cssRegex = Regex("""<link\s+[^>]*href=["']([^"']+\.css)["'][^>]*>""", RegexOption.IGNORE_CASE)
-            html = cssRegex.replace(html) { match ->
-                val ref = match.groupValues[1]
-                val cssFile = safeResolve(project, ref)
-                if (cssFile != null && cssFile.exists()) {
-                    "<style>\n${cssFile.readText()}\n</style>"
-                } else match.value
-            }
-
-            val jsRegex = Regex("""<script\s+[^>]*src=["']([^"']+\.js)["'][^>]*>\s*</script>""", RegexOption.IGNORE_CASE)
-            html = jsRegex.replace(html) { match ->
-                val ref = match.groupValues[1]
-                val jsFile = safeResolve(project, ref)
-                if (jsFile != null && jsFile.exists()) {
-                    "<script>\n${jsFile.readText()}\n</script>"
-                } else match.value
-            }
-
-            if (injectDebugBridge) {
-                val bridgeScript = """
-                    <script>
-                    (function() {
-                        function notify(level, msg) {
-                            if (window.PocketPalDebug && window.PocketPalDebug.postLog) {
-                                window.PocketPalDebug.postLog(level, String(msg));
-                            }
-                        }
-                        window.addEventListener('error', function(e) {
-                            notify('ERROR', (e.message || 'Script error') + ' (line ' + (e.lineno || '?') + ')');
-                        });
-                        window.addEventListener('unhandledrejection', function(e) {
-                            notify('ERROR', 'Unhandled Promise: ' + (e.reason && e.reason.message ? e.reason.message : e.reason));
-                        });
-                        var origWarn = console.warn;
-                        console.warn = function() {
-                            notify('WARN', Array.prototype.slice.call(arguments).join(' '));
-                            origWarn.apply(console, arguments);
-                        };
-                        var origError = console.error;
-                        console.error = function() {
-                            notify('ERROR', Array.prototype.slice.call(arguments).join(' '));
-                            origError.apply(console, arguments);
-                        };
-                    })();
-                    </script>
-                """.trimIndent()
-                html = if (html.contains("<head>", ignoreCase = true)) {
-                    html.replaceFirst(Regex("<head>", RegexOption.IGNORE_CASE), "<head>\n$bridgeScript")
-                } else {
-                    "$bridgeScript\n$html"
-                }
-            }
-            html
+    /**
+     * Produces a self-contained HTML document combining index.html + inline local CSS/JS,
+     * suppresses favicon 404 noise, injects a non-intrusive debug + smoke-test bridge, and
+     * records exact 1-based bundled line offsets for accurate error source mapping.
+     */
+    suspend fun buildPreviewHtmlWithSourceMap(
+        project: CodingProjectEntity,
+        injectDebugBridge: Boolean = true
+    ): PreviewBundleResult = withContext(Dispatchers.IO) {
+        val dir = File(projectsRoot, project.rootDirName)
+        val indexFile = File(dir, "index.html")
+        if (!indexFile.exists()) {
+            val inspectorHtml = buildNativeInspectorHtml(project, dir)
+            return@withContext PreviewBundleResult(inspectorHtml, emptyList())
         }
 
+        val rawHtml = indexFile.readText()
+        val mappings = mutableListOf<SourceLineMapping>()
+        val combined = StringBuilder()
+
+        // Helper to count current 1-based line number in combined buffer
+        fun currentLine(): Int = combined.count { it == '\n' } + 1
+
+        var workingHtml = rawHtml
+        // Suppress favicon.ico network requests cleanly unless already specified (inline so index.html line numbers stay exact)
+        if (!workingHtml.contains("rel=\"icon\"", ignoreCase = true) &&
+            !workingHtml.contains("rel='icon'", ignoreCase = true)
+        ) {
+            val faviconLink = "<link rel=\"icon\" href=\"data:,\">"
+            workingHtml = if (workingHtml.contains("<head>", ignoreCase = true)) {
+                workingHtml.replaceFirst(Regex("<head>", RegexOption.IGNORE_CASE), "<head>$faviconLink")
+            } else {
+                "$faviconLink$workingHtml"
+            }
+        }
+
+        if (injectDebugBridge) {
+            val bridgeScript = """
+                <script>
+                (function() {
+                    window.__pocketpalErrors = [];
+                    window.__pocketpalFrameTickOk = false;
+                    function notify(level, msg, lineNo) {
+                        var text = String(msg || '');
+                        if (text.toLowerCase().indexOf('favicon.ico') !== -1) return;
+                        if (level === 'ERROR') {
+                            window.__pocketpalErrors.push({ message: text, line: lineNo || null });
+                        }
+                        if (window.PocketPalDebug && window.PocketPalDebug.postLog) {
+                            window.PocketPalDebug.postLog(level, text, lineNo ? ('line ' + lineNo) : 'runtime');
+                        }
+                    }
+                    window.addEventListener('error', function(e) {
+                        notify('ERROR', (e.message || 'Script error') + ' (line ' + (e.lineno || '?') + ')', e.lineno || null);
+                    });
+                    window.addEventListener('unhandledrejection', function(e) {
+                        var reason = e.reason && e.reason.message ? e.reason.message : e.reason;
+                        notify('ERROR', 'Unhandled Promise: ' + reason, null);
+                    });
+                    var origWarn = console.warn;
+                    console.warn = function() {
+                        notify('WARN', Array.prototype.slice.call(arguments).join(' '), null);
+                        origWarn.apply(console, arguments);
+                    };
+                    var origError = console.error;
+                    console.error = function() {
+                        notify('ERROR', Array.prototype.slice.call(arguments).join(' '), null);
+                        origError.apply(console, arguments);
+                    };
+                    if (typeof requestAnimationFrame === 'function') {
+                        requestAnimationFrame(function() {
+                            requestAnimationFrame(function() {
+                                window.__pocketpalFrameTickOk = true;
+                            });
+                        });
+                    } else {
+                        window.__pocketpalFrameTickOk = true;
+                    }
+                    window.__pocketpalCheckStateNow = function() {
+                        var canvases = Array.prototype.slice.call(document.querySelectorAll('canvas'));
+                        var nonZero = 0;
+                        var ctxOk = true;
+                        for (var i = 0; i < canvases.length; i++) {
+                            var c = canvases[i];
+                            if ((c.width || c.clientWidth || 0) > 0 && (c.height || c.clientHeight || 0) > 0) {
+                                nonZero++;
+                            }
+                            try {
+                                if (!c.getContext('2d') && !c.getContext('webgl')) {
+                                    ctxOk = false;
+                                }
+                            } catch (err) { ctxOk = false; }
+                        }
+                        var bodyLen = document.body ? document.body.querySelectorAll('*').length : 0;
+                        var textLen = document.body && document.body.innerText ? document.body.innerText.trim().length : 0;
+                        return JSON.stringify({
+                            readyState: document.readyState,
+                            domNodeCount: bodyLen + (textLen > 0 ? 1 : 0),
+                            canvasCount: canvases.length,
+                            nonZeroCanvasCount: nonZero,
+                            context2dOk: ctxOk,
+                            frameTickOk: Boolean(window.__pocketpalFrameTickOk),
+                            errorCount: window.__pocketpalErrors.length,
+                            errors: window.__pocketpalErrors.slice(0, 12)
+                        });
+                    };
+                })();
+                </script>
+            """.trimIndent()
+            workingHtml = if (workingHtml.contains("<head>", ignoreCase = true)) {
+                workingHtml.replaceFirst(Regex("<head>", RegexOption.IGNORE_CASE), "<head>\n<!--POCKETPAL_BRIDGE_START-->\n$bridgeScript\n<!--POCKETPAL_BRIDGE_END-->")
+            } else {
+                "<!--POCKETPAL_BRIDGE_START-->\n$bridgeScript\n<!--POCKETPAL_BRIDGE_END-->\n$workingHtml"
+            }
+        }
+
+        // Tokenize and substitute <link href="*.css"> and <script src="*.js"> while recording exact line ranges
+        val assetRegex = Regex(
+            """(<link\s+[^>]*href=["']([^"']+\.css)["'][^>]*>)|(<script\s+[^>]*src=["']([^"']+\.js)["'][^>]*>\s*</script>)|(<!--POCKETPAL_BRIDGE_START-->[\s\S]*?<!--POCKETPAL_BRIDGE_END-->)""",
+            RegexOption.IGNORE_CASE
+        )
+
+        var cursor = 0
+        var htmlOrigLine = 1
+
+        fun appendHtmlChunk(chunk: String) {
+            if (chunk.isEmpty()) return
+            val startBundled = currentLine()
+            val lineSpan = chunk.count { it == '\n' }
+            combined.append(chunk)
+            mappings.add(
+                SourceLineMapping(
+                    fileName = "index.html",
+                    bundledStartLine = startBundled,
+                    bundledEndLine = startBundled + lineSpan,
+                    originalStartLine = htmlOrigLine,
+                    isInternalBridge = false
+                )
+            )
+            htmlOrigLine += lineSpan
+        }
+
+        for (match in assetRegex.findAll(workingHtml)) {
+            val prefix = workingHtml.substring(cursor, match.range.first)
+            appendHtmlChunk(prefix)
+
+            val cssRef = match.groupValues[2]
+            val jsRef = match.groupValues[4]
+            val bridgeBlock = match.groupValues[5]
+
+            when {
+                bridgeBlock.isNotEmpty() -> {
+                    val bStart = currentLine()
+                    combined.append(bridgeBlock)
+                    val bEnd = currentLine()
+                    mappings.add(
+                        SourceLineMapping(
+                            fileName = "debug_bridge",
+                            bundledStartLine = bStart,
+                            bundledEndLine = bEnd,
+                            isInternalBridge = true
+                        )
+                    )
+                    // Bridge was injected synthetically; do not advance htmlOrigLine beyond 0
+                }
+                cssRef.isNotEmpty() -> {
+                    val cssFile = safeResolve(project, cssRef)
+                    if (cssFile != null && cssFile.exists()) {
+                        val cssText = cssFile.readText()
+                        combined.append("<style>\n")
+                        val cStart = currentLine()
+                        combined.append(cssText)
+                        val cEnd = currentLine()
+                        combined.append("\n</style>")
+                        mappings.add(
+                            SourceLineMapping(
+                                fileName = cssFile.name,
+                                bundledStartLine = cStart,
+                                bundledEndLine = cEnd,
+                                originalStartLine = 1
+                            )
+                        )
+                        htmlOrigLine += match.value.count { it == '\n' }
+                    } else {
+                        appendHtmlChunk(match.value)
+                    }
+                }
+                jsRef.isNotEmpty() -> {
+                    val jsFile = safeResolve(project, jsRef)
+                    if (jsFile != null && jsFile.exists()) {
+                        val jsText = jsFile.readText()
+                        combined.append("<script>\n")
+                        val jStart = currentLine()
+                        combined.append(jsText)
+                        val jEnd = currentLine()
+                        combined.append("\n</script>")
+                        mappings.add(
+                            SourceLineMapping(
+                                fileName = jsFile.name,
+                                bundledStartLine = jStart,
+                                bundledEndLine = jEnd,
+                                originalStartLine = 1
+                            )
+                        )
+                        htmlOrigLine += match.value.count { it == '\n' }
+                    } else {
+                        appendHtmlChunk(match.value)
+                    }
+                }
+            }
+            cursor = match.range.last + 1
+        }
+        appendHtmlChunk(workingHtml.substring(cursor))
+
+        PreviewBundleResult(html = combined.toString(), lineMappings = mappings)
+    }
+
+    private fun writeAtomicText(target: File, text: String) {
+        target.parentFile?.mkdirs()
+        val tmp = File(target.parentFile, ".${target.name}.tmp")
+        tmp.writeText(text, Charsets.UTF_8)
+        if (!tmp.renameTo(target)) {
+            target.writeText(text, Charsets.UTF_8)
+            tmp.delete()
+        }
+    }
+
+    private fun jsonArrayToList(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) add(arr.optString(i))
+        }
+    }
+
     private fun buildNativeInspectorHtml(project: CodingProjectEntity, dir: File): String {
-        val files = dir.listFiles()?.filter { it.isFile }?.sortedBy { it.name }.orEmpty()
+        val files = dir.listFiles()?.filter { it.isFile && !it.name.startsWith(".") }?.sortedBy { it.name }.orEmpty()
         val hasLaunchSh = files.any { it.name == "launch.sh" }
         val launchText = files.firstOrNull { it.name == "launch.sh" }?.readText().orEmpty()
         val mainText = files.firstOrNull { it.name.endsWith(".py") || it.name.endsWith(".c") || it.name.endsWith(".lua") }?.readText().orEmpty()
@@ -281,7 +750,7 @@ class ProjectWorkspaceManager(
         }
         return """
             <!DOCTYPE html>
-            <html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">
+            <html><head><meta charset="UTF-8"><link rel="icon" href="data:,"><meta name="viewport" content="width=device-width,initial-scale=1.0">
             <style>
               body { margin: 0; padding: 16px; background: #0f172a; color: #e2e8f0; font-family: system-ui, sans-serif; }
               .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 14px; margin-bottom: 12px; }
@@ -313,10 +782,10 @@ class ProjectWorkspaceManager(
 
     private fun safeResolve(project: CodingProjectEntity, relativeName: String): File? {
         val clean = relativeName.trim().removePrefix("./")
-        if (clean.isEmpty() || clean.contains("..") || clean.startsWith("/")) return null
+        if (clean.isEmpty() || clean.contains("..") || clean.startsWith("/") || clean.contains("\\") || clean.startsWith(".")) return null
         val root = File(projectsRoot, project.rootDirName).canonicalFile
         val target = File(root, clean).canonicalFile
-        return if (target.path.startsWith(root.path)) target else null
+        return if (target.path.startsWith(root.path + File.separator)) target else null
     }
 
     private fun templateFiles(title: String, template: ProjectTemplate): Map<String, String> = when (template) {

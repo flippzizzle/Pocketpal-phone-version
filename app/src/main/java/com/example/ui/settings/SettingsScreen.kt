@@ -276,6 +276,27 @@ fun SettingsScreen(
                             onValueChange = { viewModel.updateSampler(settings.temperature, it.toInt(), settings.topP, settings.maxContextChars) },
                             valueRange = 1f..80f
                         )
+                        HorizontalDivider()
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Studio Low-Temperature Coding Preset", style = MaterialTheme.typography.labelLarge)
+                                Text("Deterministic sampling for targeted patches & repair", style = MaterialTheme.typography.bodySmall)
+                            }
+                            Switch(
+                                checked = settings.codingPresetEnabled,
+                                onCheckedChange = {
+                                    viewModel.updateCodingPreset(it, settings.codingTemperature, settings.codingTopK, settings.codingTopP)
+                                }
+                            )
+                        }
+                        if (settings.codingPresetEnabled) {
+                            Text("Coding Temperature: ${"%.2f".format(settings.codingTemperature)} (Top-K: ${settings.codingTopK})", style = MaterialTheme.typography.labelMedium)
+                            Slider(
+                                value = settings.codingTemperature,
+                                onValueChange = { viewModel.updateCodingPreset(true, it, settings.codingTopK, settings.codingTopP) },
+                                valueRange = 0.05f..0.45f
+                            )
+                        }
                     }
                 }
             }
