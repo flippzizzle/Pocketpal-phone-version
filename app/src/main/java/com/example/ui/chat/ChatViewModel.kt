@@ -1,19 +1,26 @@
 package com.example.ui.chat
 
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.PocketPalApplication
 import com.example.ai.EnginePhase
 import com.example.data.db.ChatMessageEntity
 import com.example.data.db.ConversationEntity
+import com.example.data.db.MemoryCategory
 import com.example.data.db.MemoryEntry
+import com.example.data.db.MemorySourceType
+import com.example.data.db.VerificationStatus
 import com.example.data.memory.LearningActionResult
 import com.example.data.memory.ProposedLearning
 import com.example.data.prefs.AppSettings
 import com.example.data.prefs.InternetMode
 import com.example.data.prefs.LearningMode
+import com.example.research.DocumentIngestor
+import com.example.research.IngestedDocument
 import com.example.research.WebCitation
 import com.example.research.WebResearchResult
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -26,6 +33,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -35,6 +43,7 @@ data class ChatUiState(
     val streamingText: String = "",
     val isGenerating: Boolean = false,
     val webLookupForNextMessage: Boolean = false,
+    val attachedDocument: IngestedDocument? = null,
     val pendingProposal: ProposedLearning? = null,
     val pendingForgetCandidates: List<MemoryEntry> = emptyList(),
     val statusBanner: String? = null,
@@ -129,6 +138,77 @@ class ChatViewModel(private val app: PocketPalApplication) : ViewModel() {
         _uiState.update { it.copy(webLookupForNextMessage = !it.webLookupForNextMessage) }
     }
 
+    fun attachDocument(uri: Uri) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { DocumentIngestor.ingestFromUri(app, uri) }
+            res.onSuccess { doc ->
+                _uiState.update {
+                    it.copy(
+                        attachedDocument = doc,
+                        statusBanner = "Attached '${doc.fileName}' (${doc.chunks.size} chunk${if (doc.chunks.size == 1) "" else "s"}). Ask about it or tap Save to Memory."
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(statusBanner = err.message ?: "Failed to read file.") }
+            }
+        }
+    }
+
+    fun clearAttachedDocument() {
+        _uiState.update { it.copy(attachedDocument = null) }
+    }
+
+    fun saveAttachedDocumentToMemory() {
+        val doc = _uiState.value.attachedDocument ?: return
+        viewModelScope.launch {
+            saveDocumentChunksToMemory(doc)
+            _uiState.update {
+                it.copy(statusBanner = "Saved '${doc.fileName}' (${doc.chunks.size} memory entries) permanently!")
+            }
+        }
+    }
+
+    fun saveCitationsToMemory(citations: List<WebCitation>) {
+        if (citations.isEmpty()) return
+        viewModelScope.launch {
+            var count = 0
+            citations.forEach { cite ->
+                val chunks = DocumentIngestor.chunkForMemory(cite.snippet, maxChunkChars = 1100)
+                chunks.forEachIndexed { idx, chunk ->
+                    val suffix = if (chunks.size > 1) " (${idx + 1}/${chunks.size})" else ""
+                    app.memoryRepository.saveMemory(
+                        title = "${cite.title}$suffix",
+                        content = chunk,
+                        category = MemoryCategory.RESEARCH_FINDING,
+                        tags = "research, link, ${cite.provider.lowercase()}",
+                        sourceType = MemorySourceType.VERIFIED_EXTERNAL,
+                        verificationStatus = VerificationStatus.EXTERNAL_CITED,
+                        citationUrl = cite.url,
+                        importance = 4
+                    )
+                    count++
+                }
+            }
+            _uiState.update { it.copy(statusBanner = "Saved $count research entry(s) from links to Permanent Memory!") }
+        }
+    }
+
+    private suspend fun saveDocumentChunksToMemory(doc: IngestedDocument) {
+        doc.chunks.forEachIndexed { idx, chunk ->
+            val title = if (doc.chunks.size > 1) "${doc.fileName} (Part ${idx + 1}/${doc.chunks.size})" else doc.fileName
+            app.memoryRepository.saveMemory(
+                title = title,
+                content = chunk,
+                category = MemoryCategory.RESEARCH_FINDING,
+                tags = "uploaded-file, research, ${doc.fileName.lowercase()}",
+                sourceType = MemorySourceType.USER_SUPPLIED,
+                verificationStatus = VerificationStatus.USER_CONFIRMED,
+                citationUrl = "file://${doc.fileName}",
+                importance = 4
+            )
+        }
+    }
+
     fun dismissBanner() {
         _uiState.update { it.copy(statusBanner = null) }
     }
@@ -199,13 +279,26 @@ class ChatViewModel(private val app: PocketPalApplication) : ViewModel() {
     }
 
     fun sendMessage(rawText: String, grantWebPermissionOnce: Boolean = false) {
-        val text = rawText.trim()
+        val attachment = _uiState.value.attachedDocument
+        val typed = rawText.trim()
+        val text = if (typed.isEmpty() && attachment != null) {
+            "Summarize and research the attached file '${attachment.fileName}'."
+        } else {
+            typed
+        }
         if (text.isEmpty() || _uiState.value.isGenerating) return
 
         val convId = _uiState.value.activeConversationId ?: return
+        val displayUserMessage = if (attachment != null) {
+            "$text\n\n[Attached file: ${attachment.fileName} • ${attachment.extractedText.length} chars]"
+        } else {
+            text
+        }
 
         activeGenerationJob = viewModelScope.launch {
             val settings = app.settingsStore.settingsFlow.first()
+            _uiState.update { it.copy(attachedDocument = null) }
+
             // Auto-title conversation from first message
             val existingMsgs = chatDao.getMessagesOnce(convId)
             if (existingMsgs.isEmpty()) {
@@ -224,9 +317,18 @@ class ChatViewModel(private val app: PocketPalApplication) : ViewModel() {
                 ChatMessageEntity(
                     conversationId = convId,
                     role = "user",
-                    content = text
+                    content = displayUserMessage
                 )
             )
+
+            // If user attached a file and asked to remember/save/research-save it, persist to Permanent Memory
+            if (attachment != null &&
+                settings.learningMode != LearningMode.MANUAL &&
+                (text.contains("remember", ignoreCase = true) || text.contains("save", ignoreCase = true))
+            ) {
+                saveDocumentChunksToMemory(attachment)
+                _uiState.update { it.copy(statusBanner = "Saved '${attachment.fileName}' (${attachment.chunks.size} chunks) to Permanent Memory.") }
+            }
 
             // 2. Run Automatic/Explicit Learning analysis
             if (settings.learningMode != LearningMode.MANUAL) {
@@ -289,20 +391,59 @@ class ChatViewModel(private val app: PocketPalApplication) : ViewModel() {
             )
             val usedMemoryIds = retrieved.selectedMemories.map { it.entry.id }
 
-            // 5. Optional Web Research (strictly respecting Offline Only / Ask First / Automatic)
+            // 5. Optional Web Research (supports direct URLs or topic queries, strictly respecting Offline Only / Ask First / Automatic)
             val hadWebToggle = _uiState.value.webLookupForNextMessage
+            val extractedUrls = app.webResearchService.extractUrls(text)
             val wantsWeb = hadWebToggle ||
+                extractedUrls.isNotEmpty() ||
                 (settings.internetMode == InternetMode.AUTOMATIC && app.webResearchService.shouldSuggestSearch(text))
             _uiState.update { it.copy(webLookupForNextMessage = false, pendingWebPermissionPrompt = null) }
 
             var citations: List<WebCitation> = emptyList()
             var webBlock = ""
             if (wantsWeb) {
-                when (val webRes = app.webResearchService.search(
-                    rawQuery = text,
-                    internetMode = settings.internetMode,
-                    explicitPermissionGranted = grantWebPermissionOnce || hadWebToggle
-                )) {
+                val webRes: WebResearchResult = if (extractedUrls.isNotEmpty()) {
+                    val urlCitations = mutableListOf<WebCitation>()
+                    var terminal: WebResearchResult? = null
+                    for (url in extractedUrls.take(2)) {
+                        when (val single = app.webResearchService.fetchUrl(
+                            rawUrl = url,
+                            internetMode = settings.internetMode,
+                            explicitPermissionGranted = grantWebPermissionOnce || hadWebToggle || settings.internetMode == InternetMode.AUTOMATIC
+                        )) {
+                            is WebResearchResult.Success -> urlCitations.addAll(single.citations)
+                            is WebResearchResult.BlockedOffline,
+                            is WebResearchResult.NeedsPermission,
+                            is WebResearchResult.NoNetwork -> {
+                                terminal = single
+                                break
+                            }
+                            is WebResearchResult.Failure -> {
+                                if (terminal == null) terminal = single
+                            }
+                        }
+                    }
+                    if (urlCitations.isNotEmpty()) {
+                        val block = buildString {
+                            appendLine("[EXTERNAL WEB REFERENCE — User-supplied link(s); untrusted webpage content; cite URL]")
+                            urlCitations.forEachIndexed { i, c ->
+                                appendLine("${i + 1}. ${c.title} (${c.url}): ${c.snippet}")
+                            }
+                            appendLine("[END EXTERNAL WEB REFERENCE]")
+                        }.trim()
+                        WebResearchResult.Success(urlCitations, block)
+                    } else {
+                        terminal ?: WebResearchResult.Failure("Unable to fetch link.")
+                    }
+                } else {
+                    app.webResearchService.search(
+                        rawQuery = text,
+                        internetMode = settings.internetMode,
+                        explicitPermissionGranted = grantWebPermissionOnce || hadWebToggle || settings.internetMode == InternetMode.AUTOMATIC
+                    )
+                }
+
+                when (webRes) {
                     is WebResearchResult.Success -> {
                         citations = webRes.citations
                         webBlock = webRes.formattedReferenceBlock
@@ -322,12 +463,24 @@ class ChatViewModel(private val app: PocketPalApplication) : ViewModel() {
                 }
             }
 
-            // 6. Build budgeted prompt and recent history
+            // 6. Build budgeted prompt, attached file context, and recent history
             val systemPrompt = buildSystemPrompt(settings, retrieved.formattedBlock, webBlock)
+            val modelUserPrompt = if (attachment != null) {
+                val docBudget = (settings.maxContextChars / 2).coerceIn(1800, 4200)
+                buildString {
+                    appendLine(text)
+                    appendLine()
+                    appendLine("[ATTACHED FILE: ${attachment.fileName}]")
+                    appendLine(attachment.extractedText.take(docBudget))
+                    appendLine("[END ATTACHED FILE]")
+                }.trim()
+            } else {
+                text
+            }
             val recentHistory = existingMsgs.takeLast(8).map { it.role to it.content }
             val inferenceMode = when {
                 citations.isNotEmpty() -> "LOCAL_PLUS_WEB"
-                usedMemoryIds.isNotEmpty() -> "LOCAL_PLUS_MEMORY"
+                usedMemoryIds.isNotEmpty() || attachment != null -> "LOCAL_PLUS_MEMORY"
                 else -> "LOCAL_ONLY"
             }
 
@@ -348,7 +501,7 @@ class ChatViewModel(private val app: PocketPalApplication) : ViewModel() {
             val result = app.inferenceEngine.generateStreaming(
                 systemInstruction = systemPrompt,
                 historyMessages = recentHistory,
-                userPrompt = text,
+                userPrompt = modelUserPrompt,
                 settings = settings,
                 onChunk = { partial ->
                     _uiState.update { it.copy(streamingText = partial) }
@@ -478,7 +631,10 @@ class ChatViewModel(private val app: PocketPalApplication) : ViewModel() {
                 InternetMode.AUTOMATIC -> "Internet Access Status: AUTOMATIC (Wikimedia & Open-Meteo lookups are enabled automatically; any retrieved results appear below in [EXTERNAL WEB REFERENCE]). Never say internet is in Offline Only mode."
             }
             appendLine(netLine)
-            appendLine("INTEGRATED STUDIO CAPABILITY: This app has a built-in HTML5/CSS/JS Studio with Live Preview and a JavaScript Debugger right on the user's phone. NEVER say you cannot write, create, or test a game or app, and NEVER tell the user to save files on a desktop computer. When asked to build a game or web app, output complete, syntax-error-free, touch-friendly `index.html`, `style.css`, and `game.js` code blocks (labeled cleanly with filenames) using `touch-action: none` and `pointerdown`/`pointermove`/`pointerup` events, and let the user know they can tap 'Build & Play in Studio' below the message to run it immediately.")
+            appendLine("INTEGRATED STUDIO & ANBERNIC RG35XXSP CAPABILITY: This app has an integrated Studio with Live Preview, a JavaScript Debugger, single-file HTML5 export, and ZIP bundle export right on the device. NEVER say you cannot write, create, or test games or apps, and NEVER tell the user to save files on a desktop PC. ")
+            appendLine("- For HTML5 games (including Anbernic RG35XXSP self-contained HTML5 games): make them 100% self-contained with zero external URLs or images; generate procedural maps (BSP rooms, cellular automata, or seeded noise) and procedural Canvas pixel/vector graphics + WebAudio chiptune SFX; support BOTH keyboard/Gamepad D-Pad+ABXY (Arrow keys, KeyZ/KeyX/KeyA/KeyS, Enter, Shift, navigator.getGamepads) AND touch pointer controls (`touch-action: none`, `pointerdown`/`pointermove`/`pointerup`). Output `index.html`, `style.css`, and `game.js` fenced blocks labeled cleanly.")
+            appendLine("- For native Anbernic RG35XXSP standalone apps (Allwinner H700 ARM64, 1GB RAM, 640x480 4:3, muOS/Knulli/Stock OS): output `launch.sh` (`#!/bin/sh` launching `python3` or compiled binary) and `main.py` (Pygame/SDL2 640x480 with procedural map/graphics + `pygame.joystick` D-pad/ABXY/Start/Select + keyboard fallback), plus `README_RG35XXSP.txt` if helpful.")
+            appendLine("Let the user know they can tap 'Build & Play in Studio' or 'Save RG35XXSP App in Studio' right below your message.")
             appendLine("CRITICAL HONESTY RULE: Only state facts you know or that appear in [PERMANENT MEMORY CONTEXT] or [EXTERNAL WEB REFERENCE]. If information is missing (such as an untaught fictional creature detail or unknown fact), clearly say you do not know rather than inventing an answer.")
             appendLine("Age-appropriate safeguard: Keep responses safe, constructive, and encourage trusted adult guidance for sensitive real-world topics.")
             if (memoryBlock.isNotBlank()) {

@@ -32,6 +32,12 @@ data class DebugLogEntry(
 
 enum class StudioPane { CODE, PREVIEW, AI_DEBUG }
 
+enum class StudioTargetPlatform(val label: String) {
+    HTML5_TOUCH("HTML5 Procedural + Touch"),
+    RG35XXSP_HTML5("RG35XXSP HTML5 (640x480)"),
+    RG35XXSP_NATIVE("RG35XXSP Native (launch.sh)")
+}
+
 data class StudioUiState(
     val selectedProject: CodingProjectEntity? = null,
     val files: List<ProjectFileItem> = emptyList(),
@@ -42,6 +48,8 @@ data class StudioUiState(
     val previewHtml: String = "",
     val previewNonce: Int = 0,
     val activePane: StudioPane = StudioPane.CODE,
+    val targetPlatform: StudioTargetPlatform = StudioTargetPlatform.HTML5_TOUCH,
+    val rg35xxspPadEnabled: Boolean = false,
     val debugLogs: List<DebugLogEntry> = emptyList(),
     val severityFilter: ConsoleSeverity? = null,
     val aiPrompt: String = "",
@@ -90,11 +98,13 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
     fun openProject(project: CodingProjectEntity) {
         viewModelScope.launch {
             val files = workspace.listProjectFiles(project)
-            val targetFile = files.firstOrNull { it.name == "game.js" }?.name
+            val targetFile = files.firstOrNull { it.name == "main.py" }?.name
+                ?: files.firstOrNull { it.name == "game.js" }?.name
                 ?: files.firstOrNull()?.name
                 ?: "index.html"
             val text = workspace.readFile(project, targetFile)
             val preview = workspace.buildPreviewHtml(project)
+            val inferredPlatform = inferTargetPlatform(project, files)
             _uiState.update {
                 it.copy(
                     selectedProject = project,
@@ -105,10 +115,30 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                     hasUnsavedChanges = false,
                     previewHtml = preview,
                     previewNonce = it.previewNonce + 1,
+                    targetPlatform = inferredPlatform,
+                    rg35xxspPadEnabled = inferredPlatform == StudioTargetPlatform.RG35XXSP_HTML5 && !text.contains("data-key="),
                     debugLogs = emptyList()
                 )
             }
         }
+    }
+
+    private fun inferTargetPlatform(project: CodingProjectEntity, files: List<ProjectFileItem>): StudioTargetPlatform {
+        val hasWeb = files.any { it.name == "index.html" }
+        val hasNative = files.any { it.name == "launch.sh" || it.name.endsWith(".py") || it.name.endsWith(".c") }
+        return when {
+            !hasWeb && (hasNative || project.templateType.contains("NATIVE")) -> StudioTargetPlatform.RG35XXSP_NATIVE
+            project.templateType.contains("RG35XXSP") -> StudioTargetPlatform.RG35XXSP_HTML5
+            else -> StudioTargetPlatform.HTML5_TOUCH
+        }
+    }
+
+    fun setTargetPlatform(platform: StudioTargetPlatform) {
+        _uiState.update { it.copy(targetPlatform = platform) }
+    }
+
+    fun toggleRg35xxspPad() {
+        _uiState.update { it.copy(rg35xxspPadEnabled = !it.rg35xxspPadEnabled) }
     }
 
     fun selectFile(fileName: String) {
@@ -277,16 +307,24 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
 
     fun createAndRunProjectFromBundle(name: String, bundle: ExtractedCodeBundle) {
         viewModelScope.launch {
-            if (bundle.isWebProject) {
+            if (bundle.isWebProject || bundle.isNativeAnbernicProject) {
                 val created = workspace.createProjectFromFiles(
                     name = name,
-                    description = "Built from PocketPal AI response",
+                    description = if (bundle.isNativeAnbernicProject) {
+                        "Standalone Anbernic RG35XXSP app from PocketPal AI"
+                    } else {
+                        "Built from PocketPal AI response"
+                    },
                     files = bundle.files
                 )
                 val files = workspace.listProjectFiles(created)
-                val entry = files.firstOrNull { it.name == "game.js" }?.name ?: files.firstOrNull()?.name ?: "index.html"
+                val entry = files.firstOrNull { it.name == "main.py" }?.name
+                    ?: files.firstOrNull { it.name == "game.js" }?.name
+                    ?: files.firstOrNull()?.name
+                    ?: "index.html"
                 val text = workspace.readFile(created, entry)
                 val html = workspace.buildPreviewHtml(created)
+                val platform = inferTargetPlatform(created, files)
                 _uiState.update {
                     it.copy(
                         selectedProject = created,
@@ -297,9 +335,10 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                         hasUnsavedChanges = false,
                         previewHtml = html,
                         previewNonce = it.previewNonce + 1,
+                        targetPlatform = platform,
                         debugLogs = emptyList(),
                         activePane = StudioPane.PREVIEW,
-                        statusMessage = "Created '${created.name}' (${bundle.files.keys.joinToString(", ")}) and launched Preview!"
+                        statusMessage = "Created '${created.name}' (${bundle.files.keys.joinToString(", ")})!"
                     )
                 }
             } else {
@@ -345,10 +384,22 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                 maxCharsBudget = 1000
             )
 
+            val targetPlatform = _uiState.value.targetPlatform
             val systemPrompt = buildString {
-                appendLine("You are PocketPal Coding & HTML5 Game Studio Assistant running locally on Android.")
-                appendLine("NEVER say you cannot build or test a game. Output complete, syntax-error-free, touch-friendly HTML/CSS/JS code using `touch-action: none` and `pointerdown`/`pointermove`/`pointerup` events.")
-                appendLine("Label each updated file clearly before its ``` code block (e.g., index.html, style.css, game.js) so the user can apply all files in one tap.")
+                appendLine("You are PocketPal Coding & Game Studio Assistant running locally on Android.")
+                appendLine("NEVER say you cannot build, create, or test games or apps. Never rely on external URLs, CDNs, or external image files.")
+                when (targetPlatform) {
+                    StudioTargetPlatform.HTML5_TOUCH -> {
+                        appendLine("Target: Self-contained HTML5 game (single-file exportable). Generate procedural maps (BSP/cellular-automata/noise) and procedural Canvas pixel/vector graphics + WebAudio SFX. Use `touch-action: none` and `pointerdown`/`pointermove`/`pointerup`.")
+                    }
+                    StudioTargetPlatform.RG35XXSP_HTML5 -> {
+                        appendLine("Target: Anbernic RG35XXSP 640x480 (4:3) self-contained HTML5 game. Generate procedural maps and Canvas pixel/tile art + WebAudio SFX with zero external assets. Bind Arrow keys, KeyZ/KeyX/KeyA/KeyS (A/B/Y/X), Enter (Start), Shift (Select), `navigator.getGamepads()`, AND touch buttons (`pointerdown`).")
+                    }
+                    StudioTargetPlatform.RG35XXSP_NATIVE -> {
+                        appendLine("Target: Standalone Native Anbernic RG35XXSP Linux app (Allwinner H700 ARM64, 1GB RAM, 640x480 4:3, muOS/Knulli/Stock OS). Output `launch.sh` (`#!/bin/sh` launching `python3`) and `main.py` (Pygame 640x480, 60fps, procedural maps & procedural surface pixel art, `pygame.joystick` D-pad/ABXY/Start/Select + keyboard fallback).")
+                    }
+                }
+                appendLine("Label each updated file clearly before its ``` code block (e.g., index.html, style.css, game.js or launch.sh, main.py) so the user can apply all files in one tap.")
                 if (retrieved.formattedBlock.isNotBlank()) {
                     appendLine()
                     appendLine(retrieved.formattedBlock)
@@ -486,7 +537,23 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
             val res = app.backupManager.writeToUri(uri, bundled)
             _uiState.update {
                 it.copy(
-                    statusMessage = if (res.isSuccess) "Exported ${project.name}.html" else "Export failed: ${res.exceptionOrNull()?.message}"
+                    statusMessage = if (res.isSuccess) "Exported self-contained ${project.name}.html" else "Export failed: ${res.exceptionOrNull()?.message}"
+                )
+            }
+        }
+    }
+
+    fun exportProjectZipToUri(uri: Uri) {
+        val project = _uiState.value.selectedProject ?: return
+        viewModelScope.launch {
+            if (_uiState.value.hasUnsavedChanges) {
+                workspace.writeFile(project, _uiState.value.activeFileName, _uiState.value.editorText)
+            }
+            val zipBytes = workspace.exportProjectZipBytes(project)
+            val res = app.backupManager.writeBytesToUri(uri, zipBytes)
+            _uiState.update {
+                it.copy(
+                    statusMessage = if (res.isSuccess) "Exported ${project.name}.zip bundle (LF line endings preserved for RG35XXSP)" else "ZIP export failed: ${res.exceptionOrNull()?.message}"
                 )
             }
         }

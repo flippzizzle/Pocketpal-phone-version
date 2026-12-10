@@ -2,11 +2,13 @@ package com.example.studio
 
 data class ExtractedCodeBundle(
     val files: Map<String, String>,
-    val isWebProject: Boolean
+    val isWebProject: Boolean,
+    val isNativeAnbernicProject: Boolean = false
 )
 
 /**
- * Extracts single or multi-file HTML/CSS/JS code blocks from AI markdown responses.
+ * Extracts single or multi-file code blocks (HTML/CSS/JS as well as Python/Shell/C/Lua for Anbernic RG35XXSP)
+ * from AI markdown responses.
  */
 object CodeBundleExtractor {
 
@@ -27,9 +29,8 @@ object CodeBundleExtractor {
                 continue
             }
 
-            val contextBefore = markdown.substring(lastEnd, match.range.first).takeLast(180).lowercase()
+            val contextBefore = markdown.substring(lastEnd, match.range.first).takeLast(200).lowercase()
             val targetName = inferFileName(lang, contextBefore, code, files)
-            // Keep first or longest block if duplicate name appears
             val existing = files[targetName]
             if (existing == null || code.length > existing.length) {
                 files[targetName] = code
@@ -43,7 +44,18 @@ object CodeBundleExtractor {
                 it.endsWith(".css", ignoreCase = true) ||
                 it.endsWith(".js", ignoreCase = true)
         }
-        return ExtractedCodeBundle(files = files, isWebProject = isWeb)
+        val isNativeAnbernic = !isWeb && files.keys.any {
+            it.endsWith(".sh", ignoreCase = true) ||
+                it.endsWith(".py", ignoreCase = true) ||
+                it.endsWith(".c", ignoreCase = true) ||
+                it.endsWith(".cpp", ignoreCase = true) ||
+                it.endsWith(".lua", ignoreCase = true)
+        }
+        return ExtractedCodeBundle(
+            files = files,
+            isWebProject = isWeb,
+            isNativeAnbernicProject = isNativeAnbernic
+        )
     }
 
     private fun inferFileName(
@@ -52,8 +64,9 @@ object CodeBundleExtractor {
         code: String,
         alreadyFound: Map<String, String>
     ): String {
-        // Explicit filename in preceding heading/line
-        val explicitNameMatch = Regex("""([a-zA-Z0-9_-]+\.(?:html|css|js))""").findAll(contextBefore).lastOrNull()
+        val explicitNameMatch = Regex(
+            """([a-zA-Z0-9_-]+\.(?:html|htm|css|js|py|sh|c|h|cpp|lua|json|txt|md))"""
+        ).findAll(contextBefore).lastOrNull()
         if (explicitNameMatch != null) {
             return explicitNameMatch.groupValues[1]
         }
@@ -62,10 +75,14 @@ object CodeBundleExtractor {
             lang in setOf("html", "htm") || code.contains("<!DOCTYPE", ignoreCase = true) || code.contains("<html", ignoreCase = true) -> "index.html"
             lang == "css" -> "style.css"
             lang in setOf("js", "javascript") -> "game.js"
+            lang in setOf("sh", "bash", "shell") || code.startsWith("#!/bin/sh") || code.startsWith("#!/bin/bash") -> "launch.sh"
+            lang in setOf("py", "python", "python3") || code.contains("import pygame") || code.contains("def main(") -> "main.py"
+            lang in setOf("c", "cpp", "c++") -> if (lang == "c") "main.c" else "main.cpp"
+            lang == "lua" -> "main.lua"
             code.contains("requestAnimationFrame") || code.contains("document.getElementById") || code.contains("addEventListener") -> "game.js"
             code.contains("{") && code.contains("}") && !code.contains("function ") && !code.contains("const ") && !code.contains("let ") -> "style.css"
             "index.html" !in alreadyFound -> "index.html"
-            else -> "script_${alreadyFound.size + 1}.js"
+            else -> "module_${alreadyFound.size + 1}.txt"
         }
     }
 }

@@ -100,10 +100,12 @@ class BackupManager(
         }
     }
 
-    suspend fun writeToUri(uri: Uri, content: String): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun writeToUri(uri: Uri, content: String): Result<Unit> = writeBytesToUri(uri, content.toByteArray(Charsets.UTF_8))
+
+    suspend fun writeBytesToUri(uri: Uri, bytes: ByteArray): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             context.contentResolver.openOutputStream(uri)?.use { out ->
-                out.write(content.toByteArray(Charsets.UTF_8))
+                out.write(bytes)
                 out.flush()
             } ?: error("Unable to open output stream for selected file.")
             Unit

@@ -3,12 +3,17 @@ package com.example.studio
 import android.content.Context
 import com.example.data.db.CodingProjectEntity
 import com.example.data.db.ProjectDao
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 
 enum class ProjectTemplate(val label: String, val description: String) {
+    RG35XXSP_PROCEDURAL_HTML("RG35XXSP Procedural Dungeon (HTML5)", "Self-contained 640x480 procedural HTML5 dungeon with canvas pixel sprites, WebAudio SFX & D-pad/ABXY controls."),
+    RG35XXSP_NATIVE_PYGAME("RG35XXSP Native App (launch.sh + Pygame)", "Standalone native Linux app bundle (launch.sh + main.py) for muOS, Knulli, and Stock Anbernic OS."),
     SIDE_SCROLLER("Side-Scroller Runner", "Mobile touch side-scroller with scrolling world, platforms, coins, obstacles, and jump/move controls."),
     ARCADE("Star Runner (HTML5 Arcade)", "Touch/swipe space dodger with score, particles, and 60fps Canvas loop."),
     PLATFORMER("Hop Bot (Platformer)", "Side-view jump game with gravity, platforms, coins, and touch controls."),
@@ -65,7 +70,20 @@ class ProjectWorkspaceManager(
         val dir = File(projectsRoot, dirName).apply { mkdirs() }
 
         val normalizedFiles = files.toMutableMap()
-        if ("index.html" !in normalizedFiles) {
+        val hasWebFiles = normalizedFiles.keys.any {
+            it.endsWith(".html", ignoreCase = true) ||
+                it.endsWith(".css", ignoreCase = true) ||
+                it.endsWith(".js", ignoreCase = true)
+        }
+        val isNativeAnbernic = !hasWebFiles && normalizedFiles.keys.any {
+            it.endsWith(".sh", ignoreCase = true) ||
+                it.endsWith(".py", ignoreCase = true) ||
+                it.endsWith(".c", ignoreCase = true) ||
+                it.endsWith(".cpp", ignoreCase = true) ||
+                it.endsWith(".lua", ignoreCase = true)
+        }
+
+        if (!isNativeAnbernic && "index.html" !in normalizedFiles) {
             val hasCss = "style.css" in normalizedFiles
             val hasJs = "game.js" in normalizedFiles
             normalizedFiles["index.html"] = buildString {
@@ -80,16 +98,28 @@ class ProjectWorkspaceManager(
 
         for ((fileName, content) in normalizedFiles) {
             val safeName = fileName.trim().substringAfterLast('/').ifEmpty { "file.txt" }
-            File(dir, safeName).writeText(content)
+            val normalizedText = if (safeName.endsWith(".sh") || safeName.endsWith(".py")) {
+                content.replace("\r\n", "\n")
+            } else {
+                content
+            }
+            File(dir, safeName).writeText(normalizedText)
+        }
+
+        val entryFile = when {
+            "index.html" in normalizedFiles -> "index.html"
+            "launch.sh" in normalizedFiles -> "launch.sh"
+            "main.py" in normalizedFiles -> "main.py"
+            else -> normalizedFiles.keys.firstOrNull() ?: "index.html"
         }
 
         val now = System.currentTimeMillis()
         val entity = CodingProjectEntity(
             name = cleanName,
             description = description.ifBlank { "Created in PocketPal Studio" },
-            templateType = templateType,
+            templateType = if (isNativeAnbernic && templateType == "CUSTOM_AI") "RG35XXSP_NATIVE_AI" else templateType,
             rootDirName = dirName,
-            entryFile = "index.html",
+            entryFile = entryFile,
             createdAt = now,
             updatedAt = now
         )
@@ -101,9 +131,35 @@ class ProjectWorkspaceManager(
         for ((fileName, content) in files) {
             val file = safeResolve(project, fileName) ?: continue
             file.parentFile?.mkdirs()
-            file.writeText(content)
+            val normalizedText = if (fileName.endsWith(".sh") || fileName.endsWith(".py")) {
+                content.replace("\r\n", "\n")
+            } else {
+                content
+            }
+            file.writeText(normalizedText)
         }
         projectDao.update(project.copy(updatedAt = System.currentTimeMillis()))
+    }
+
+    suspend fun exportProjectZipBytes(project: CodingProjectEntity): ByteArray = withContext(Dispatchers.IO) {
+        val slug = project.name.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').ifEmpty { "pocketpal_app" }
+        val files = listProjectFiles(project)
+        val baos = ByteArrayOutputStream()
+        ZipOutputStream(baos).use { zip ->
+            for (item in files) {
+                val entry = ZipEntry("$slug/${item.name}")
+                zip.putNextEntry(entry)
+                val rawText = File(item.absolutePath).readText()
+                val outText = if (item.name.endsWith(".sh") || item.name.endsWith(".py")) {
+                    rawText.replace("\r\n", "\n")
+                } else {
+                    rawText
+                }
+                zip.write(outText.toByteArray(Charsets.UTF_8))
+                zip.closeEntry()
+            }
+        }
+        baos.toByteArray()
     }
 
     suspend fun deleteProject(project: CodingProjectEntity) = withContext(Dispatchers.IO) {
@@ -149,8 +205,11 @@ class ProjectWorkspaceManager(
     suspend fun buildPreviewHtml(project: CodingProjectEntity, injectDebugBridge: Boolean = true): String =
         withContext(Dispatchers.IO) {
             val dir = File(projectsRoot, project.rootDirName)
-            val indexFile = File(dir, project.entryFile)
-            var html = if (indexFile.exists()) indexFile.readText() else "<html><body><h3>No index.html</h3></body></html>"
+            val indexFile = File(dir, "index.html")
+            if (!indexFile.exists()) {
+                return@withContext buildNativeInspectorHtml(project, dir)
+            }
+            var html = indexFile.readText()
 
             // Inline relative <link href="..."> and <script src="..."> cleanly from the project directory
             val cssRegex = Regex("""<link\s+[^>]*href=["']([^"']+\.css)["'][^>]*>""", RegexOption.IGNORE_CASE)
@@ -208,6 +267,50 @@ class ProjectWorkspaceManager(
             html
         }
 
+    private fun buildNativeInspectorHtml(project: CodingProjectEntity, dir: File): String {
+        val files = dir.listFiles()?.filter { it.isFile }?.sortedBy { it.name }.orEmpty()
+        val hasLaunchSh = files.any { it.name == "launch.sh" }
+        val launchText = files.firstOrNull { it.name == "launch.sh" }?.readText().orEmpty()
+        val mainText = files.firstOrNull { it.name.endsWith(".py") || it.name.endsWith(".c") || it.name.endsWith(".lua") }?.readText().orEmpty()
+        val has640x480 = mainText.contains("640") && mainText.contains("480")
+        val hasJoystick = mainText.contains("joystick", ignoreCase = true) || mainText.contains("SDL", ignoreCase = true)
+        val hasShebang = launchText.startsWith("#!/bin/")
+        val escapedName = project.name.replace("<", "&lt;")
+        val fileRows = files.joinToString("") { f ->
+            "<li><code>${f.name}</code> (${f.length()} bytes)</li>"
+        }
+        return """
+            <!DOCTYPE html>
+            <html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">
+            <style>
+              body { margin: 0; padding: 16px; background: #0f172a; color: #e2e8f0; font-family: system-ui, sans-serif; }
+              .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 14px; margin-bottom: 12px; }
+              h2 { margin: 0 0 6px; color: #5eead4; font-size: 18px; }
+              .ok { color: #4ade80; font-weight: 600; }
+              .warn { color: #fbbf24; font-weight: 600; }
+              code { background: #0b1120; padding: 2px 6px; border-radius: 4px; color: #93c5fd; }
+            </style></head>
+            <body>
+              <div class="card">
+                <h2>Anbernic RG35XXSP Native App: $escapedName</h2>
+                <p>This is a standalone Linux/ARM64 app bundle (not a browser webpage). Tap the ZIP export button in the toolbar to save a ready-to-deploy bundle for muOS, Knulli, or Anbernic Stock OS.</p>
+              </div>
+              <div class="card">
+                <strong>Preflight Checks</strong>
+                <ul>
+                  <li class="${if (hasLaunchSh && hasShebang) "ok" else "warn"}">${if (hasLaunchSh && hasShebang) "PASS" else "CHECK"}: launch.sh entrypoint &amp; POSIX shebang</li>
+                  <li class="${if (has640x480) "ok" else "warn"}">${if (has640x480) "PASS" else "INFO"}: 640x480 (4:3) RG35XXSP display configuration</li>
+                  <li class="${if (hasJoystick) "ok" else "warn"}">${if (hasJoystick) "PASS" else "INFO"}: Joystick / SDL GameController / D-Pad handling</li>
+                </ul>
+              </div>
+              <div class="card">
+                <strong>Bundle Files (${files.size})</strong>
+                <ul>$fileRows</ul>
+              </div>
+            </body></html>
+        """.trimIndent()
+    }
+
     private fun safeResolve(project: CodingProjectEntity, relativeName: String): File? {
         val clean = relativeName.trim().removePrefix("./")
         if (clean.isEmpty() || clean.contains("..") || clean.startsWith("/")) return null
@@ -217,6 +320,8 @@ class ProjectWorkspaceManager(
     }
 
     private fun templateFiles(title: String, template: ProjectTemplate): Map<String, String> = when (template) {
+        ProjectTemplate.RG35XXSP_PROCEDURAL_HTML -> AnbernicTemplates.proceduralHtmlDungeon(title)
+        ProjectTemplate.RG35XXSP_NATIVE_PYGAME -> AnbernicTemplates.nativePygameApp(title)
         ProjectTemplate.SIDE_SCROLLER -> mapOf(
             "index.html" to """
                 <!DOCTYPE html>

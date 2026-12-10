@@ -1,7 +1,10 @@
 package com.example.ui.chat
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,13 +29,18 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.BookmarkAdded
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.PublicOff
 import androidx.compose.material.icons.filled.Refresh
@@ -52,6 +60,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -60,7 +69,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -77,11 +88,11 @@ import com.example.data.db.ConversationEntity
 import com.example.data.prefs.AppSettings
 import com.example.data.prefs.InternetMode
 import com.example.research.WebCitation
-import androidx.compose.material.icons.filled.PlayArrow
 import com.example.studio.CodeBundleExtractor
 import com.example.studio.ExtractedCodeBundle
 import com.example.ui.components.CompanionFaceBadge
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -105,10 +116,44 @@ fun ChatScreen(
 
     val listState = rememberLazyListState()
     val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
+    var autoFollowBottom by remember { mutableStateOf(true) }
 
-    LaunchedEffect(messages.size, uiState.streamingText) {
+    val attachFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.attachDocument(uri)
+        }
+    }
+
+    LaunchedEffect(listState) {
+        listState.interactionSource.interactions.collect { interaction ->
+            if (interaction is DragInteraction.Start) {
+                autoFollowBottom = false
+            }
+        }
+    }
+
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress to listState.canScrollForward }
+            .collect { (scrolling, canScrollForward) ->
+                if (!scrolling && !canScrollForward) {
+                    autoFollowBottom = true
+                }
+            }
+    }
+
+    LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) {
-            listState.animateScrollToItem((messages.size - 1).coerceAtLeast(0))
+            autoFollowBottom = true
+            listState.scrollToItem(messages.lastIndex)
+        }
+    }
+
+    LaunchedEffect(uiState.streamingText) {
+        if (uiState.streamingText.isNotEmpty() && autoFollowBottom && !listState.isScrollInProgress && messages.isNotEmpty()) {
+            listState.scrollToItem(messages.lastIndex, 1_000_000)
         }
     }
 
@@ -259,49 +304,71 @@ fun ChatScreen(
             }
         }
 
-        // Messages list
-        LazyColumn(
-            state = listState,
+        // Messages list with user-respecting auto-follow & Jump-to-bottom control
+        Box(
             modifier = Modifier
                 .weight(1f)
-                .fillMaxWidth(),
-            contentPadding = PaddingValues(12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .fillMaxWidth()
         ) {
-            if (messages.isEmpty()) {
-                item {
-                    EmptyChatGuide(
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (messages.isEmpty()) {
+                    item {
+                        EmptyChatGuide(
+                            companionName = settings.companionName,
+                            onQuickPrompt = { input = it }
+                        )
+                    }
+                }
+
+                itemsIndexed(messages, key = { _, msg -> msg.id }) { idx, msg ->
+                    val displayText = if (uiState.isGenerating && msg.role == "assistant" && msg == messages.lastOrNull() && uiState.streamingText.isNotEmpty()) {
+                        uiState.streamingText
+                    } else {
+                        msg.content
+                    }
+                    val precedingUserPrompt = if (idx > 0 && messages[idx - 1].role == "user") {
+                        messages[idx - 1].content
+                    } else {
+                        null
+                    }
+                    ChatMessageCard(
+                        message = msg,
+                        displayContent = displayText,
+                        precedingUserPrompt = precedingUserPrompt,
                         companionName = settings.companionName,
-                        onQuickPrompt = { input = it }
+                        isLastAssistant = msg.role == "assistant" && msg == messages.lastOrNull(),
+                        isGenerating = uiState.isGenerating,
+                        onCopy = { clipboard.setText(AnnotatedString(displayText)) },
+                        onEdit = { editingMessage = msg },
+                        onRegenerate = { viewModel.regenerateLastResponse() },
+                        onDelete = { viewModel.deleteMessage(msg.id) },
+                        onInspectMemories = { viewModel.inspectUsedMemories(msg.usedMemoryIdsJson) },
+                        onSaveCitationsToMemory = { viewModel.saveCitationsToMemory(it) },
+                        onCreateProjectInStudio = onCreateProjectInStudio
                     )
                 }
             }
 
-            itemsIndexed(messages, key = { _, msg -> msg.id }) { idx, msg ->
-                val displayText = if (uiState.isGenerating && msg.role == "assistant" && msg == messages.lastOrNull() && uiState.streamingText.isNotEmpty()) {
-                    uiState.streamingText
-                } else {
-                    msg.content
+            if (listState.canScrollForward && !autoFollowBottom) {
+                SmallFloatingActionButton(
+                    onClick = {
+                        autoFollowBottom = true
+                        if (messages.isNotEmpty()) {
+                            scope.launch { listState.animateScrollToItem(messages.lastIndex, 1_000_000) }
+                        }
+                    },
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(12.dp)
+                        .testTag("jump_to_bottom_button")
+                ) {
+                    Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Jump to latest message")
                 }
-                val precedingUserPrompt = if (idx > 0 && messages[idx - 1].role == "user") {
-                    messages[idx - 1].content
-                } else {
-                    null
-                }
-                ChatMessageCard(
-                    message = msg,
-                    displayContent = displayText,
-                    precedingUserPrompt = precedingUserPrompt,
-                    companionName = settings.companionName,
-                    isLastAssistant = msg.role == "assistant" && msg == messages.lastOrNull(),
-                    isGenerating = uiState.isGenerating,
-                    onCopy = { clipboard.setText(AnnotatedString(displayText)) },
-                    onEdit = { editingMessage = msg },
-                    onRegenerate = { viewModel.regenerateLastResponse() },
-                    onDelete = { viewModel.deleteMessage(msg.id) },
-                    onInspectMemories = { viewModel.inspectUsedMemories(msg.usedMemoryIdsJson) },
-                    onCreateProjectInStudio = onCreateProjectInStudio
-                )
             }
         }
 
@@ -417,12 +484,53 @@ fun ChatScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                uiState.attachedDocument?.let { doc ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(Icons.Default.AttachFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(doc.fileName, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("${doc.extractedText.length} chars • ${doc.chunks.size} chunk(s)", style = MaterialTheme.typography.labelSmall)
+                            }
+                            TextButton(
+                                onClick = { viewModel.saveAttachedDocumentToMemory() },
+                                modifier = Modifier.testTag("save_chat_attachment_memory_button")
+                            ) {
+                                Text("Save to Memory")
+                            }
+                            IconButton(onClick = { viewModel.clearAttachedDocument() }, modifier = Modifier.size(32.dp)) {
+                                Icon(Icons.Default.Close, contentDescription = "Remove attachment", modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+
                 Row(
                     verticalAlignment = Alignment.Bottom,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    IconButton(
+                        onClick = {
+                            attachFileLauncher.launch(
+                                arrayOf("text/*", "application/pdf", "application/json", "application/xml", "*/*")
+                            )
+                        },
+                        modifier = Modifier.size(48.dp).testTag("attach_chat_file_button")
+                    ) {
+                        Icon(Icons.Default.AttachFile, contentDescription = "Attach file for research")
+                    }
+
                     if (settings.internetMode != InternetMode.OFFLINE_ONLY) {
                         FilterChip(
                             selected = uiState.webLookupForNextMessage,
@@ -438,7 +546,7 @@ fun ChatScreen(
                     OutlinedTextField(
                         value = input,
                         onValueChange = { input = it },
-                        placeholder = { Text("Ask, teach, or build code...") },
+                        placeholder = { Text("Ask, paste link, attach file, or build game...") },
                         maxLines = 5,
                         modifier = Modifier
                             .weight(1f)
@@ -461,7 +569,7 @@ fun ChatScreen(
                                 input = ""
                                 viewModel.sendMessage(prompt)
                             },
-                            enabled = input.isNotBlank(),
+                            enabled = input.isNotBlank() || uiState.attachedDocument != null,
                             modifier = Modifier
                                 .size(48.dp)
                                 .testTag("send_message_button")
@@ -684,6 +792,7 @@ private fun ChatMessageCard(
     onRegenerate: () -> Unit,
     onDelete: () -> Unit,
     onInspectMemories: () -> Unit,
+    onSaveCitationsToMemory: (List<WebCitation>) -> Unit,
     onCreateProjectInStudio: (String, ExtractedCodeBundle) -> Unit
 ) {
     val isUser = message.role == "user"
@@ -752,6 +861,15 @@ private fun ChatMessageCard(
                                 }
                             )
                         }
+                        if (citations.isNotEmpty()) {
+                            AssistChip(
+                                onClick = { onSaveCitationsToMemory(citations) },
+                                label = { Text("Save to Memory") },
+                                leadingIcon = {
+                                    Icon(Icons.Default.BookmarkAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+                                }
+                            )
+                        }
                     }
                 }
 
@@ -785,10 +903,12 @@ private fun ChatMessageCard(
                             )
                             Spacer(Modifier.width(4.dp))
                             Text(
-                                if (extractedBundle.isWebProject) {
-                                    "Build & Play in Studio (${extractedBundle.files.size} file${if (extractedBundle.files.size == 1) "" else "s"})"
-                                } else {
-                                    "Open in Studio"
+                                when {
+                                    extractedBundle.isNativeAnbernicProject ->
+                                        "Save RG35XXSP App (${extractedBundle.files.size} files)"
+                                    extractedBundle.isWebProject ->
+                                        "Build & Play in Studio (${extractedBundle.files.size} file${if (extractedBundle.files.size == 1) "" else "s"})"
+                                    else -> "Open in Studio"
                                 },
                                 style = MaterialTheme.typography.labelMedium
                             )

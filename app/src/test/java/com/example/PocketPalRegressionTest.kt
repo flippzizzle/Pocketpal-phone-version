@@ -12,11 +12,14 @@ import com.example.data.memory.MemoryRepository
 import com.example.data.memory.MemoryRetriever
 import com.example.data.prefs.InternetMode
 import com.example.data.prefs.SettingsStore
+import com.example.research.DocumentIngestor
 import com.example.research.WebResearchResult
 import com.example.research.WebResearchService
 import com.example.studio.CodeBundleExtractor
 import com.example.studio.ProjectTemplate
 import com.example.studio.ProjectWorkspaceManager
+import java.io.ByteArrayInputStream
+import java.util.zip.ZipInputStream
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
@@ -227,5 +230,89 @@ class PocketPalRegressionTest {
         assertTrue(preview.contains("pointerdown"))
         assertTrue(preview.contains("Side-Scroller Runner ready"))
         workspace.deleteProject(project)
+    }
+
+    @Test
+    fun `web research service validates safe public links and detects urls in prompts`() {
+        val webService = WebResearchService(context, OkHttpClient())
+        val urls = webService.extractUrls("Please research https://en.wikipedia.org/wiki/Anbernic and tell me about it.")
+        assertEquals(listOf("https://en.wikipedia.org/wiki/Anbernic"), urls)
+        assertTrue(webService.shouldSuggestSearch("Check https://example.com/guide.html"))
+        assertTrue(webService.isSafePublicUrl("https://en.wikipedia.org/wiki/Anbernic"))
+        assertFalse(webService.isSafePublicUrl("http://localhost:8080/admin"))
+        assertFalse(webService.isSafePublicUrl("http://192.168.1.10/"))
+        assertFalse(webService.isSafePublicUrl("http://127.0.0.1/"))
+    }
+
+    @Test
+    fun `document ingestor extracts html pdf and chunks text for permanent memory`() {
+        val (title, body) = DocumentIngestor.extractReadableTextFromHtml(
+            "<html><head><title>RG35XXSP Notes</title><style>body{color:red}</style></head><body><h1>Allwinner H700</h1><p>Runs Pygame and SDL2 games at 640x480.</p><script>bad()</script></body></html>"
+        )
+        assertEquals("RG35XXSP Notes", title)
+        assertTrue(body.contains("Runs Pygame and SDL2 games"))
+        assertFalse(body.contains("bad()"))
+
+        val fakePdf = "%PDF-1.4\n1 0 obj\n<< /Length 44 >>\nstream\nBT (PocketPal Anbernic Research Note) Tj ET\nendstream\nendobj".toByteArray()
+        val pdfText = DocumentIngestor.extractReadableTextFromPdfBytes(fakePdf)
+        assertTrue(pdfText.contains("PocketPal Anbernic Research Note"))
+
+        val longText = List(12) { idx -> "Paragraph $idx: " + "x".repeat(250) }.joinToString("\n\n")
+        val chunks = DocumentIngestor.chunkForMemory(longText, maxChunkChars = 900)
+        assertTrue(chunks.size >= 3)
+        assertTrue(chunks.all { it.length <= 900 })
+    }
+
+    @Test
+    fun `anbernic rg35xxsp native and procedural html5 projects build inspect and export zip`() = runTest {
+        val aiNativeReply = """
+            ### `launch.sh`
+            ```sh
+            #!/bin/sh
+            exec python3 "$(dirname "$0")/main.py"
+            ```
+            ### `main.py`
+            ```python
+            import pygame
+            screen = pygame.display.set_mode((640, 480))
+            pygame.joystick.init()
+            ```
+        """.trimIndent()
+
+        val bundle = CodeBundleExtractor.extract(aiNativeReply)
+        assertNotNull(bundle)
+        assertTrue(bundle!!.isNativeAnbernicProject)
+        assertFalse(bundle.isWebProject)
+        assertEquals(setOf("launch.sh", "main.py"), bundle.files.keys)
+
+        val workspace = ProjectWorkspaceManager(context, db.projectDao())
+        val nativeProj = workspace.createProjectFromFiles(
+            name = "SP Cavern",
+            description = "Native Anbernic test",
+            files = bundle.files
+        )
+        assertEquals("launch.sh", nativeProj.entryFile)
+        val inspectorHtml = workspace.buildPreviewHtml(nativeProj, injectDebugBridge = false)
+        assertTrue(inspectorHtml.contains("PASS: launch.sh"))
+        assertTrue(inspectorHtml.contains("PASS: 640x480"))
+
+        val zipBytes = workspace.exportProjectZipBytes(nativeProj)
+        val zipEntries = mutableListOf<String>()
+        ZipInputStream(ByteArrayInputStream(zipBytes)).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                zipEntries.add(entry.name)
+                entry = zis.nextEntry
+            }
+        }
+        assertTrue(zipEntries.any { it.endsWith("/launch.sh") })
+        assertTrue(zipEntries.any { it.endsWith("/main.py") })
+        workspace.deleteProject(nativeProj)
+
+        val htmlProj = workspace.createProject("SP Dungeon", "Procedural", ProjectTemplate.RG35XXSP_PROCEDURAL_HTML)
+        val selfContainedHtml = workspace.buildPreviewHtml(htmlProj, injectDebugBridge = false)
+        assertTrue(selfContainedHtml.contains("generateDungeon"))
+        assertTrue(selfContainedHtml.contains("width=\"640\" height=\"480\""))
+        workspace.deleteProject(htmlProj)
     }
 }

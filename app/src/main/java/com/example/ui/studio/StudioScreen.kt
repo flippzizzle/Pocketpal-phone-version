@@ -12,7 +12,9 @@ import android.webkit.WebViewClient
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -84,6 +86,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.studio.ProjectTemplate
 import com.example.ui.theme.JetBrainsMonoFontFamily
 
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.material.icons.filled.Archive
+import androidx.compose.material.icons.filled.SportsEsports
+
 @Composable
 fun StudioScreen(
     viewModel: StudioViewModel
@@ -94,11 +100,18 @@ fun StudioScreen(
     var showProjectPicker by remember { mutableStateOf(false) }
     var showNewProjectDialog by remember { mutableStateOf(false) }
     var showNewFileDialog by remember { mutableStateOf(false) }
+    var showExportMenu by remember { mutableStateOf(false) }
 
     val exportHtmlLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("text/html")
     ) { uri ->
         if (uri != null) viewModel.exportStandaloneHtmlToUri(uri)
+    }
+
+    val exportZipLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        if (uri != null) viewModel.exportProjectZipToUri(uri)
     }
 
     val errorCount = remember(uiState.debugLogs) {
@@ -167,14 +180,37 @@ fun StudioScreen(
                         )
                     }
 
-                    IconButton(
-                        onClick = {
-                            val name = (uiState.selectedProject?.name ?: "game").replace(" ", "_")
-                            exportHtmlLauncher.launch("$name.html")
-                        },
-                        modifier = Modifier.testTag("export_html_button")
-                    ) {
-                        Icon(Icons.Default.Download, contentDescription = "Export standalone HTML")
+                    Box {
+                        IconButton(
+                            onClick = { showExportMenu = true },
+                            modifier = Modifier.testTag("export_html_button")
+                        ) {
+                            Icon(Icons.Default.Download, contentDescription = "Export project")
+                        }
+                        DropdownMenu(
+                            expanded = showExportMenu,
+                            onDismissRequest = { showExportMenu = false }
+                        ) {
+                            val baseName = (uiState.selectedProject?.name ?: "game").replace(Regex("[^a-zA-Z0-9_-]"), "_")
+                            if (uiState.targetPlatform != StudioTargetPlatform.RG35XXSP_NATIVE) {
+                                DropdownMenuItem(
+                                    text = { Text("Export Self-Contained .HTML") },
+                                    leadingIcon = { Icon(Icons.Default.Download, contentDescription = null) },
+                                    onClick = {
+                                        showExportMenu = false
+                                        exportHtmlLauncher.launch("$baseName.html")
+                                    }
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = { Text("Export .ZIP Bundle (RG35XXSP Ready)") },
+                                leadingIcon = { Icon(Icons.Default.Archive, contentDescription = null) },
+                                onClick = {
+                                    showExportMenu = false
+                                    exportZipLauncher.launch("$baseName.zip")
+                                }
+                            )
+                        }
                     }
 
                     IconButton(
@@ -248,6 +284,9 @@ fun StudioScreen(
                     html = uiState.previewHtml,
                     reloadNonce = uiState.previewNonce,
                     errorCount = errorCount,
+                    targetPlatform = uiState.targetPlatform,
+                    rg35xxspPadEnabled = uiState.rg35xxspPadEnabled,
+                    onTogglePad = { viewModel.toggleRg35xxspPad() },
                     onReload = { viewModel.reloadPreview() },
                     onOpenDebug = { viewModel.setActivePane(StudioPane.AI_DEBUG) },
                     onConsoleLog = { sev, msg, src -> viewModel.appendDebugLog(sev, msg, src) }
@@ -256,6 +295,7 @@ fun StudioScreen(
             StudioPane.AI_DEBUG -> {
                 DebugAndAiPane(
                     uiState = uiState,
+                    onTargetPlatformChanged = { viewModel.setTargetPlatform(it) },
                     onFilterChanged = { viewModel.setSeverityFilter(it) },
                     onClearLogs = { viewModel.clearDebugLogs() },
                     onPromptChanged = { viewModel.updateAiPrompt(it) },
@@ -269,12 +309,15 @@ fun StudioScreen(
 
     if (showNewProjectDialog) {
         var name by remember { mutableStateOf("") }
-        var selectedTemplate by remember { mutableStateOf(ProjectTemplate.ARCADE) }
+        var selectedTemplate by remember { mutableStateOf(ProjectTemplate.RG35XXSP_PROCEDURAL_HTML) }
         AlertDialog(
             onDismissRequest = { showNewProjectDialog = false },
-            title = { Text("New HTML5 Game / Code Project") },
+            title = { Text("New Game / RG35XXSP Project") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     OutlinedTextField(
                         value = name,
                         onValueChange = { name = it },
@@ -291,6 +334,11 @@ fun StudioScreen(
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
+                    Text(
+                        selectedTemplate.description,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             },
             confirmButton = {
@@ -465,11 +513,20 @@ private fun LivePreviewPane(
     html: String,
     reloadNonce: Int,
     errorCount: Int,
+    targetPlatform: StudioTargetPlatform,
+    rg35xxspPadEnabled: Boolean,
+    onTogglePad: () -> Unit,
     onReload: () -> Unit,
     onOpenDebug: () -> Unit,
     onConsoleLog: (ConsoleSeverity, String, String) -> Unit
 ) {
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
+    fun sendVirtualKey(code: String, down: Boolean) {
+        val type = if (down) "keydown" else "keyup"
+        val js = "window.dispatchEvent(new KeyboardEvent('$type', {code: '$code', key: '$code', bubbles: true}));"
+        webViewRef?.evaluateJavascript(js, null)
+    }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -490,11 +547,30 @@ private fun LivePreviewPane(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("Sandboxed Local HTML5 Runtime", style = MaterialTheme.typography.labelMedium)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                if (targetPlatform == StudioTargetPlatform.RG35XXSP_NATIVE) {
+                    "RG35XXSP Native Preflight"
+                } else if (rg35xxspPadEnabled) {
+                    "RG35XXSP 4:3 Simulator"
+                } else {
+                    "Sandboxed HTML5 Runtime"
+                },
+                style = MaterialTheme.typography.labelMedium,
+                modifier = Modifier.weight(1f)
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (targetPlatform != StudioTargetPlatform.RG35XXSP_NATIVE) {
+                    FilterChip(
+                        selected = rg35xxspPadEnabled,
+                        onClick = onTogglePad,
+                        label = { Text("4:3 Pad") },
+                        leadingIcon = { Icon(Icons.Default.SportsEsports, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        modifier = Modifier.testTag("toggle_rg35xxsp_pad_chip")
+                    )
+                }
                 AssistChip(
                     onClick = onOpenDebug,
-                    label = { Text(if (errorCount > 0) "Errors: $errorCount" else "Console") },
+                    label = { Text(if (errorCount > 0) "Err: $errorCount" else "Console") },
                     leadingIcon = { Icon(Icons.Default.BugReport, contentDescription = null, modifier = Modifier.size(16.dp)) }
                 )
                 IconButton(onClick = onReload) {
@@ -503,9 +579,16 @@ private fun LivePreviewPane(
             }
         }
 
-        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+        Box(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            contentAlignment = Alignment.Center
+        ) {
             AndroidView(
-                modifier = Modifier.fillMaxSize().testTag("html_preview_webview"),
+                modifier = if (rg35xxspPadEnabled && targetPlatform != StudioTargetPlatform.RG35XXSP_NATIVE) {
+                    Modifier.fillMaxWidth().aspectRatio(4f / 3f).testTag("html_preview_webview")
+                } else {
+                    Modifier.fillMaxSize().testTag("html_preview_webview")
+                },
                 factory = { ctx ->
                     WebView(ctx).apply {
                         webViewRef = this
@@ -566,12 +649,77 @@ private fun LivePreviewPane(
                 }
             )
         }
+
+        if (rg35xxspPadEnabled && targetPlatform != StudioTargetPlatform.RG35XXSP_NATIVE) {
+            Surface(color = MaterialTheme.colorScheme.surfaceVariant, tonalElevation = 4.dp) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        HandheldKeyButton("▲", "ArrowUp", ::sendVirtualKey)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            HandheldKeyButton("◀", "ArrowLeft", ::sendVirtualKey)
+                            HandheldKeyButton("▶", "ArrowRight", ::sendVirtualKey)
+                        }
+                        HandheldKeyButton("▼", "ArrowDown", ::sendVirtualKey)
+                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        HandheldKeyButton("SELECT", "Shift", ::sendVirtualKey)
+                        HandheldKeyButton("START", "Enter", ::sendVirtualKey)
+                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        HandheldKeyButton("X", "KeyX", ::sendVirtualKey, filled = true)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            HandheldKeyButton("Y", "KeyA", ::sendVirtualKey, filled = true)
+                            HandheldKeyButton("A", "KeyZ", ::sendVirtualKey, filled = true)
+                        }
+                        HandheldKeyButton("B", "KeyS", ::sendVirtualKey, filled = true)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HandheldKeyButton(
+    label: String,
+    keyCode: String,
+    onKeyEvent: (String, Boolean) -> Unit,
+    filled: Boolean = false
+) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = if (filled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
+        tonalElevation = 2.dp,
+        modifier = Modifier.pointerInput(keyCode) {
+            detectTapGestures(
+                onPress = {
+                    onKeyEvent(keyCode, true)
+                    try {
+                        awaitRelease()
+                    } finally {
+                        onKeyEvent(keyCode, false)
+                    }
+                }
+            )
+        }
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge,
+            color = if (filled) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+        )
     }
 }
 
 @Composable
 private fun DebugAndAiPane(
     uiState: StudioUiState,
+    onTargetPlatformChanged: (StudioTargetPlatform) -> Unit,
     onFilterChanged: (ConsoleSeverity?) -> Unit,
     onClearLogs: () -> Unit,
     onPromptChanged: (String) -> Unit,
@@ -590,6 +738,17 @@ private fun DebugAndAiPane(
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
+        // Target Platform selector for AI code generation
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(StudioTargetPlatform.entries) { platform ->
+                FilterChip(
+                    selected = uiState.targetPlatform == platform,
+                    onClick = { onTargetPlatformChanged(platform) },
+                    label = { Text(platform.label, style = MaterialTheme.typography.labelSmall) }
+                )
+            }
+        }
+
         // Console Header + Filters
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -651,23 +810,30 @@ private fun DebugAndAiPane(
         // Offline AI Coding Assistant
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             OutlinedButton(
-                onClick = { onAskAi("Fix any bugs or console errors in this file and return the full corrected code.") },
+                onClick = { onAskAi("Fix any bugs or console errors in this project and return the full corrected files.") },
                 enabled = !uiState.isAiGenerating,
                 modifier = Modifier.weight(1f).testTag("ai_fix_errors_button")
             ) {
                 Icon(Icons.Default.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("AI Fix Errors", maxLines = 1)
+                Text("Fix Bugs", maxLines = 1)
             }
             OutlinedButton(
-                onClick = { onAskAi("Explain how this code works step by step for an 11-year-old game developer.") },
+                onClick = { onAskAi("Add procedural map generation and procedural sprite graphics with zero external assets.") },
                 enabled = !uiState.isAiGenerating,
                 modifier = Modifier.weight(1f)
             ) {
-                Text("Explain File", maxLines = 1)
+                Text("Proc-Gen", maxLines = 1)
+            }
+            OutlinedButton(
+                onClick = { onAskAi("Explain how this code works step by step.") },
+                enabled = !uiState.isAiGenerating,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Explain", maxLines = 1)
             }
         }
 
