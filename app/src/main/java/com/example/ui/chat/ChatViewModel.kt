@@ -1,0 +1,508 @@
+package com.example.ui.chat
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.PocketPalApplication
+import com.example.ai.EnginePhase
+import com.example.data.db.ChatMessageEntity
+import com.example.data.db.ConversationEntity
+import com.example.data.db.MemoryEntry
+import com.example.data.memory.LearningActionResult
+import com.example.data.memory.ProposedLearning
+import com.example.data.prefs.AppSettings
+import com.example.data.prefs.InternetMode
+import com.example.data.prefs.LearningMode
+import com.example.research.WebCitation
+import com.example.research.WebResearchResult
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+
+data class ChatUiState(
+    val activeConversationId: Long? = null,
+    val searchQuery: String = "",
+    val streamingText: String = "",
+    val isGenerating: Boolean = false,
+    val webLookupForNextMessage: Boolean = false,
+    val pendingProposal: ProposedLearning? = null,
+    val pendingForgetCandidates: List<MemoryEntry> = emptyList(),
+    val statusBanner: String? = null,
+    val inspectedMemories: List<MemoryEntry> = emptyList(),
+    val pendingWebPermissionPrompt: String? = null
+)
+
+class ChatViewModel(private val app: PocketPalApplication) : ViewModel() {
+
+    private val chatDao = app.database.chatDao()
+    private val settingsFlow: StateFlow<AppSettings> = app.settingsStore.settingsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppSettings())
+
+    private val _uiState = MutableStateFlow(ChatUiState())
+    val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
+
+    val conversations: StateFlow<List<ConversationEntity>> = chatDao.observeConversations()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val engineMetrics = app.inferenceEngine.metrics
+    val installedModels = app.modelManager.installedModels
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val messages: StateFlow<List<ChatMessageEntity>> = _uiState
+        .flatMapLatest { state ->
+            val id = state.activeConversationId
+            if (id == null) flowOf(emptyList()) else chatDao.observeMessages(id)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val filteredConversations: StateFlow<List<ConversationEntity>> = combine(
+        conversations,
+        _uiState
+    ) { list, state ->
+        val q = state.searchQuery.trim()
+        if (q.isEmpty()) list else list.filter { it.title.contains(q, ignoreCase = true) }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private var activeGenerationJob: Job? = null
+
+    init {
+        viewModelScope.launch {
+            val latest = chatDao.getLatestConversation()
+            val convId = latest?.id ?: chatDao.insertConversation(
+                ConversationEntity(title = "New Conversation")
+            )
+            _uiState.update { it.copy(activeConversationId = convId) }
+        }
+    }
+
+    fun selectConversation(id: Long) {
+        _uiState.update { it.copy(activeConversationId = id, statusBanner = null) }
+    }
+
+    fun createNewConversation() {
+        viewModelScope.launch {
+            val id = chatDao.insertConversation(ConversationEntity(title = "New Conversation"))
+            _uiState.update {
+                it.copy(
+                    activeConversationId = id,
+                    pendingProposal = null,
+                    pendingForgetCandidates = emptyList(),
+                    statusBanner = null
+                )
+            }
+        }
+    }
+
+    fun renameConversation(conversation: ConversationEntity, newTitle: String) {
+        viewModelScope.launch {
+            val clean = newTitle.trim().ifEmpty { "Conversation" }
+            chatDao.updateConversation(conversation.copy(title = clean, updatedAt = System.currentTimeMillis()))
+        }
+    }
+
+    fun deleteConversation(id: Long) {
+        viewModelScope.launch {
+            chatDao.deleteConversation(id)
+            if (_uiState.value.activeConversationId == id) {
+                val next = chatDao.getLatestConversation()
+                val newId = next?.id ?: chatDao.insertConversation(ConversationEntity(title = "New Conversation"))
+                _uiState.update { it.copy(activeConversationId = newId) }
+            }
+        }
+    }
+
+    fun updateSearchQuery(q: String) {
+        _uiState.update { it.copy(searchQuery = q) }
+    }
+
+    fun toggleWebLookupForNextMessage() {
+        _uiState.update { it.copy(webLookupForNextMessage = !it.webLookupForNextMessage) }
+    }
+
+    fun dismissBanner() {
+        _uiState.update { it.copy(statusBanner = null) }
+    }
+
+    fun dismissLearningProposal() {
+        _uiState.update { it.copy(pendingProposal = null) }
+    }
+
+    fun acceptLearningProposal(supersedeConflict: Boolean) {
+        val proposal = _uiState.value.pendingProposal ?: return
+        viewModelScope.launch {
+            app.learningEngine.commitProposal(proposal, supersedeConflict)
+            _uiState.update {
+                it.copy(
+                    pendingProposal = null,
+                    statusBanner = if (supersedeConflict && proposal.conflictingMemory != null) {
+                        "Updated memory '${proposal.title}' (previous version preserved in history)."
+                    } else {
+                        "Saved to Permanent Memory: '${proposal.title}'"
+                    }
+                )
+            }
+        }
+    }
+
+    fun confirmForgetMemories(ids: List<Long>) {
+        viewModelScope.launch {
+            ids.forEach { app.memoryRepository.deleteMemory(it) }
+            _uiState.update {
+                it.copy(
+                    pendingForgetCandidates = emptyList(),
+                    statusBanner = "Forgot ${ids.size} matching memory item(s)."
+                )
+            }
+        }
+    }
+
+    fun dismissForgetPrompt() {
+        _uiState.update { it.copy(pendingForgetCandidates = emptyList()) }
+    }
+
+    fun inspectUsedMemories(idsJson: String) {
+        viewModelScope.launch {
+            val ids = parseIdArray(idsJson)
+            val entries = app.memoryRepository.getByIds(ids)
+            _uiState.update { it.copy(inspectedMemories = entries) }
+        }
+    }
+
+    fun closeMemoryInspector() {
+        _uiState.update { it.copy(inspectedMemories = emptyList()) }
+    }
+
+    fun loadConfiguredModelIfNeeded() {
+        viewModelScope.launch {
+            val settings = settingsFlow.value
+            val path = app.modelManager.resolveModelPath(settings.activeModelId, settings.customModelPath)
+            if (path == null) {
+                _uiState.update {
+                    it.copy(statusBanner = "No .litertlm model found. Open Settings -> Model Manager to import or download Gemma 4 E4B.")
+                }
+                return@launch
+            }
+            val display = app.modelManager.installedModels.value
+                .firstOrNull { it.absolutePath == path }?.displayName ?: "Local Model"
+            app.inferenceEngine.loadModel(path, display, settings.backendPref)
+        }
+    }
+
+    fun sendMessage(rawText: String, grantWebPermissionOnce: Boolean = false) {
+        val text = rawText.trim()
+        if (text.isEmpty() || _uiState.value.isGenerating) return
+
+        val convId = _uiState.value.activeConversationId ?: return
+        val settings = settingsFlow.value
+
+        activeGenerationJob = viewModelScope.launch {
+            // Auto-title conversation from first message
+            val existingMsgs = chatDao.getMessagesOnce(convId)
+            if (existingMsgs.isEmpty()) {
+                chatDao.getConversationById(convId)?.let { conv ->
+                    chatDao.updateConversation(
+                        conv.copy(
+                            title = text.take(36),
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                }
+            }
+
+            // 1. Persist user message immediately
+            chatDao.insertMessage(
+                ChatMessageEntity(
+                    conversationId = convId,
+                    role = "user",
+                    content = text
+                )
+            )
+
+            // 2. Run Automatic/Explicit Learning analysis
+            if (settings.learningMode != LearningMode.MANUAL) {
+                when (val learnRes = app.learningEngine.analyzeUserMessage(text)) {
+                    is LearningActionResult.BlockedSensitive -> {
+                        _uiState.update { it.copy(statusBanner = learnRes.reason) }
+                    }
+                    is LearningActionResult.ForgetMatch -> {
+                        _uiState.update { it.copy(pendingForgetCandidates = learnRes.matchingMemories) }
+                    }
+                    is LearningActionResult.Candidate -> {
+                        val proposal = learnRes.proposal
+                        if (settings.learningMode == LearningMode.AUTOMATIC &&
+                            (proposal.conflictingMemory == null || proposal.isCorrection)
+                        ) {
+                            app.learningEngine.commitProposal(
+                                proposal,
+                                supersedeConflict = proposal.isCorrection && proposal.conflictingMemory != null
+                            )
+                            _uiState.update {
+                                it.copy(statusBanner = "Learned permanently: ${proposal.title}")
+                            }
+                        } else {
+                            _uiState.update { it.copy(pendingProposal = proposal) }
+                        }
+                    }
+                    LearningActionResult.None -> Unit
+                }
+            }
+
+            // 3. Ensure local engine is loaded (if a model file exists on disk)
+            if (app.inferenceEngine.metrics.value.phase != EnginePhase.READY) {
+                val path = app.modelManager.resolveModelPath(settings.activeModelId, settings.customModelPath)
+                if (path != null) {
+                    val name = app.modelManager.installedModels.value
+                        .firstOrNull { it.absolutePath == path }?.displayName ?: "Local Model"
+                    app.inferenceEngine.loadModel(path, name, settings.backendPref)
+                }
+            }
+
+            // If still not ready (e.g. no model imported yet), explain clearly instead of simulating!
+            if (app.inferenceEngine.metrics.value.phase != EnginePhase.READY) {
+                chatDao.insertMessage(
+                    ChatMessageEntity(
+                        conversationId = convId,
+                        role = "assistant",
+                        content = "Offline model not loaded yet. Import or download `gemma-4-E4B-it.litertlm` in **Settings -> Model Manager** to run local LiteRT-LM inference.",
+                        inferenceMode = "LOCAL_ONLY",
+                        errorMessage = app.inferenceEngine.metrics.value.errorMessage ?: "No model installed"
+                    )
+                )
+                return@launch
+            }
+
+            // 4. Retrieve relevant memories via RAG
+            val retrieved = app.memoryRetriever.retrieveForQuery(
+                query = text,
+                maxResults = 6,
+                maxCharsBudget = (settings.maxContextChars / 3).coerceIn(1200, 3000)
+            )
+            val usedMemoryIds = retrieved.selectedMemories.map { it.entry.id }
+
+            // 5. Optional Web Research (strictly respecting Offline Only / Ask First / Automatic)
+            val wantsWeb = _uiState.value.webLookupForNextMessage ||
+                (settings.internetMode == InternetMode.AUTOMATIC && app.webResearchService.shouldSuggestSearch(text))
+            _uiState.update { it.copy(webLookupForNextMessage = false, pendingWebPermissionPrompt = null) }
+
+            var citations: List<WebCitation> = emptyList()
+            var webBlock = ""
+            if (wantsWeb) {
+                when (val webRes = app.webResearchService.search(
+                    rawQuery = text,
+                    internetMode = settings.internetMode,
+                    explicitPermissionGranted = grantWebPermissionOnce || _uiState.value.webLookupForNextMessage
+                )) {
+                    is WebResearchResult.Success -> {
+                        citations = webRes.citations
+                        webBlock = webRes.formattedReferenceBlock
+                    }
+                    is WebResearchResult.BlockedOffline -> {
+                        _uiState.update { it.copy(statusBanner = "Internet is set to Offline Only. Answering locally.") }
+                    }
+                    is WebResearchResult.NeedsPermission -> {
+                        _uiState.update { it.copy(pendingWebPermissionPrompt = text) }
+                    }
+                    is WebResearchResult.NoNetwork -> {
+                        _uiState.update { it.copy(statusBanner = "${webRes.message} Using local memory only.") }
+                    }
+                    is WebResearchResult.Failure -> {
+                        _uiState.update { it.copy(statusBanner = "Web lookup note: ${webRes.error}") }
+                    }
+                }
+            }
+
+            // 6. Build budgeted prompt and recent history
+            val systemPrompt = buildSystemPrompt(settings, retrieved.formattedBlock, webBlock)
+            val recentHistory = existingMsgs.takeLast(8).map { it.role to it.content }
+            val inferenceMode = when {
+                citations.isNotEmpty() -> "LOCAL_PLUS_WEB"
+                usedMemoryIds.isNotEmpty() -> "LOCAL_PLUS_MEMORY"
+                else -> "LOCAL_ONLY"
+            }
+
+            // Insert placeholder streaming message
+            val placeholderId = chatDao.insertMessage(
+                ChatMessageEntity(
+                    conversationId = convId,
+                    role = "assistant",
+                    content = "",
+                    usedMemoryIdsJson = JSONArray(usedMemoryIds).toString(),
+                    citationsJson = serializeCitations(citations),
+                    inferenceMode = inferenceMode
+                )
+            )
+
+            _uiState.update { it.copy(isGenerating = true, streamingText = "") }
+
+            val result = app.inferenceEngine.generateStreaming(
+                systemInstruction = systemPrompt,
+                historyMessages = recentHistory,
+                userPrompt = text,
+                settings = settings,
+                onChunk = { partial ->
+                    _uiState.update { it.copy(streamingText = partial) }
+                }
+            )
+
+            val finalContent = result.text.ifBlank {
+                result.error?.let { "Inference error: $it" } ?: "(Stopped before output)"
+            }
+
+            chatDao.updateMessage(
+                ChatMessageEntity(
+                    id = placeholderId,
+                    conversationId = convId,
+                    role = "assistant",
+                    content = finalContent,
+                    timestamp = System.currentTimeMillis(),
+                    usedMemoryIdsJson = JSONArray(usedMemoryIds).toString(),
+                    citationsJson = serializeCitations(citations),
+                    inferenceMode = inferenceMode,
+                    ttftMs = result.ttftMs,
+                    tokensPerSec = result.tokensPerSec,
+                    errorMessage = result.error
+                )
+            )
+            chatDao.getConversationById(convId)?.let { conv ->
+                chatDao.updateConversation(
+                    conv.copy(
+                        modelId = app.inferenceEngine.metrics.value.loadedModelName,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+            }
+            _uiState.update { it.copy(isGenerating = false, streamingText = "") }
+        }
+    }
+
+    fun stopGeneration() {
+        app.inferenceEngine.cancelActiveGeneration()
+    }
+
+    fun deleteMessage(messageId: Long) {
+        viewModelScope.launch {
+            chatDao.deleteMessage(messageId)
+        }
+    }
+
+    fun editUserMessageAndResend(message: ChatMessageEntity, newText: String) {
+        val clean = newText.trim()
+        if (clean.isEmpty() || _uiState.value.isGenerating) return
+        viewModelScope.launch {
+            chatDao.deleteMessagesAfter(message.conversationId, message.id - 1)
+            sendMessage(clean)
+        }
+    }
+
+    fun regenerateLastResponse() {
+        if (_uiState.value.isGenerating) return
+        val current = messages.value
+        val lastUser = current.lastOrNull { it.role == "user" } ?: return
+        viewModelScope.launch {
+            chatDao.deleteMessagesAfter(lastUser.conversationId, lastUser.id)
+            // Re-run generation without duplicating user message
+            val settings = settingsFlow.value
+            val convId = lastUser.conversationId
+            val priorHistory = chatDao.getMessagesOnce(convId).dropLast(1).takeLast(8).map { it.role to it.content }
+            val retrieved = app.memoryRetriever.retrieveForQuery(lastUser.content)
+            val usedIds = retrieved.selectedMemories.map { it.entry.id }
+            val sysPrompt = buildSystemPrompt(settings, retrieved.formattedBlock, "")
+            val mode = if (usedIds.isNotEmpty()) "LOCAL_PLUS_MEMORY" else "LOCAL_ONLY"
+
+            val placeholderId = chatDao.insertMessage(
+                ChatMessageEntity(
+                    conversationId = convId,
+                    role = "assistant",
+                    content = "",
+                    usedMemoryIdsJson = JSONArray(usedIds).toString(),
+                    inferenceMode = mode
+                )
+            )
+            _uiState.update { it.copy(isGenerating = true, streamingText = "") }
+            val res = app.inferenceEngine.generateStreaming(
+                systemInstruction = sysPrompt,
+                historyMessages = priorHistory,
+                userPrompt = lastUser.content,
+                settings = settings,
+                onChunk = { partial -> _uiState.update { it.copy(streamingText = partial) } }
+            )
+            chatDao.updateMessage(
+                ChatMessageEntity(
+                    id = placeholderId,
+                    conversationId = convId,
+                    role = "assistant",
+                    content = res.text.ifBlank { res.error ?: "(Stopped)" },
+                    usedMemoryIdsJson = JSONArray(usedIds).toString(),
+                    inferenceMode = mode,
+                    ttftMs = res.ttftMs,
+                    tokensPerSec = res.tokensPerSec,
+                    errorMessage = res.error
+                )
+            )
+            _uiState.update { it.copy(isGenerating = false, streamingText = "") }
+        }
+    }
+
+    fun buildExportMarkdown(): String {
+        val msgs = messages.value
+        return buildString {
+            appendLine("# PocketPal Conversation Export")
+            appendLine()
+            for (m in msgs) {
+                val speaker = if (m.role == "user") "User" else settingsFlow.value.companionName
+                appendLine("### $speaker")
+                appendLine(m.content)
+                appendLine()
+            }
+        }
+    }
+
+    private fun buildSystemPrompt(settings: AppSettings, memoryBlock: String, webBlock: String): String {
+        return buildString {
+            appendLine("Name: ${settings.companionName}")
+            appendLine(settings.personality.systemDirective)
+            appendLine("CRITICAL HONESTY RULE: Only state facts you know or that appear in [PERMANENT MEMORY CONTEXT] or [EXTERNAL WEB REFERENCE]. If information is missing (such as an untaught fictional creature detail or unknown fact), clearly say you do not know rather than inventing an answer.")
+            appendLine("Age-appropriate safeguard: Keep responses safe, constructive, and encourage trusted adult guidance for sensitive real-world topics.")
+            if (memoryBlock.isNotBlank()) {
+                appendLine()
+                appendLine(memoryBlock)
+            }
+            if (webBlock.isNotBlank()) {
+                appendLine()
+                appendLine(webBlock)
+            }
+        }.trim()
+    }
+
+    private fun parseIdArray(json: String): List<Long> {
+        return runCatching {
+            val arr = JSONArray(json)
+            List(arr.length()) { idx -> arr.getLong(idx) }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun serializeCitations(citations: List<WebCitation>): String {
+        val arr = JSONArray()
+        for (c in citations) {
+            arr.put(
+                JSONObject().apply {
+                    put("title", c.title)
+                    put("url", c.url)
+                    put("snippet", c.snippet)
+                    put("provider", c.provider)
+                    put("retrievedAt", c.retrievedAt)
+                }
+            )
+        }
+        return arr.toString()
+    }
+}

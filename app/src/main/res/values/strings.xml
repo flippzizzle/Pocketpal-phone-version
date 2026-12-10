@@ -1,0 +1,14 @@
+<resources>
+    <string name="app_name">PocketPal</string>
+    <string name="nav_chat">Chat</string>
+    <string name="nav_studio">Studio</string>
+    <string name="nav_memory">Memory</string>
+    <string name="nav_research">Research</string>
+    <string name="nav_settings">Settings</string>
+    <string name="cd_companion_avatar">PocketPal companion status icon</string>
+    <string name="cd_send_message">Send message</string>
+    <string name="cd_stop_generation">Stop generation</string>
+    <string name="cd_new_chat">New conversation</string>
+    <string name="cd_run_preview">Run HTML game preview</string>
+    <string name="cd_toggle_console">Toggle debug console</string>
+</resources>

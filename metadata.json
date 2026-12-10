@@ -1,0 +1,6 @@
+{
+  "name": "PocketPal",
+  "description": "Offline-first native Android AI companion, coding studio, and HTML game lab powered by LiteRT-LM and permanent local memory.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

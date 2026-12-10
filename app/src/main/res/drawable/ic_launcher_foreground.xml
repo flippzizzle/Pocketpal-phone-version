@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer companion visor frame centered inside 66dp safe zone (21..87) -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M34,34 L74,34 C79.52,34 84,38.48 84,44 L84,64 C84,69.52 79.52,74 74,74 L58,74 L54,80 L50,74 L34,74 C28.48,74 24,69.52 24,64 L24,44 C24,38.48 28.48,34 34,34 Z" />
+    <!-- Inner dark visor screen -->
+    <path
+        android:fillColor="#FF0F172A"
+        android:pathData="M35,39 L73,39 C76.31,39 79,41.69 79,45 L79,63 C79,66.31 76.31,69 73,69 L35,69 C31.69,69 29,66.31 29,63 L29,45 C29,41.69 31.69,39 35,39 Z" />
+    <!-- Left cyan expressive eye -->
+    <path
+        android:fillColor="#FF38BDF8"
+        android:pathData="M42,47 A5,6 0 1,0 42,59 A5,6 0 1,0 42,47 Z" />
+    <!-- Right mint expressive eye -->
+    <path
+        android:fillColor="#FF34D399"
+        android:pathData="M66,47 A5,6 0 1,0 66,59 A5,6 0 1,0 66,47 Z" />
+    <!-- Friendly smile / terminal prompt curve -->
+    <path
+        android:fillColor="#FF38BDF8"
+        android:pathData="M46,61 L62,61 C62,63.8 58.4,66 54,66 C49.6,66 46,63.8 46,61 Z" />
+</vector>
