@@ -104,8 +104,30 @@ class RepetitionGuard(
  * LiteRT-LM `Input token ids are too long (>= 4096)` failures on Gemma 4 E4B.
  */
 object TokenBudget {
+    const val DEFAULT_WINDOW_TOKENS = 4_096
+    const val DEFAULT_RESERVED_OUTPUT_TOKENS = 768
+    const val DEFAULT_SAFETY_MARGIN_TOKENS = 192
     const val SAFE_MAX_INPUT_TOKENS = 2_300
     const val STUDIO_CONTEXT_TOKEN_BUDGET = 1_450
+
+    fun computeEffectiveInputLimit(
+        contextWindowTokens: Int = DEFAULT_WINDOW_TOKENS,
+        reservedOutputTokens: Int = DEFAULT_RESERVED_OUTPUT_TOKENS,
+        safetyMarginTokens: Int = DEFAULT_SAFETY_MARGIN_TOKENS
+    ): Int {
+        val window = contextWindowTokens.coerceAtLeast(1024)
+        val outputReserve = reservedOutputTokens.coerceIn(256, window / 2)
+        return (window - outputReserve - safetyMarginTokens).coerceAtLeast(512)
+    }
+
+    fun isContextOverflowError(message: String?): Boolean {
+        if (message.isNullOrBlank()) return false
+        val lower = message.lowercase()
+        return (lower.contains("token") && (lower.contains("too long") || lower.contains("exceed") || lower.contains("maximum") || lower.contains("limit"))) ||
+            lower.contains("kv cache") ||
+            lower.contains("context length") ||
+            lower.contains("status code: 3")
+    }
 
     fun estimateTokens(text: String): Int {
         if (text.isEmpty()) return 0
@@ -160,10 +182,10 @@ object TokenBudget {
         if (lines.size <= 4) {
             // Character-proportion trim for single massive lines
             val est = estimateTokens(text).coerceAtLeast(1)
-            val targetChars = ((text.length.toLong() * maxTokens * 85L) / (est * 100L)).toInt().coerceAtLeast(120)
+            val targetChars = ((text.length.toLong() * maxTokens * 80L) / (est * 100L)).toInt().coerceAtLeast(96)
             val head = targetChars / 2
             val tail = targetChars - head
-            return text.take(head) + "\n...[trimmed to fit 4096-token window]...\n" + text.takeLast(tail)
+            return text.take(head) + "\n...[trimmed to fit token window]...\n" + text.takeLast(tail)
         }
 
         // Preserve top 55% of allowed tokens and bottom 40% (so Task + Prompt tail stay intact)
@@ -209,18 +231,19 @@ object TokenBudget {
         systemInstruction: String,
         historyMessages: List<Pair<String, String>>,
         userPrompt: String,
-        maxTotalInputTokens: Int = SAFE_MAX_INPUT_TOKENS
+        maxTotalInputTokens: Int = SAFE_MAX_INPUT_TOKENS,
+        systemCapTokens: Int = (maxTotalInputTokens / 4).coerceIn(220, 720)
     ): FittedConversation {
         var trimmed = false
-        val safeSystem = if (estimateTokens(systemInstruction) > 720) {
+        val safeSystem = if (estimateTokens(systemInstruction) > systemCapTokens) {
             trimmed = true
-            compactTextToTokenLimit(systemInstruction, 720)
+            compactTextToTokenLimit(systemInstruction, systemCapTokens)
         } else {
             systemInstruction
         }
         val sysTokens = estimateTokens(safeSystem) + 32
 
-        val promptCap = (maxTotalInputTokens - sysTokens).coerceAtLeast(420)
+        val promptCap = (maxTotalInputTokens - sysTokens).coerceAtLeast(320)
         val safeUserPrompt = if (estimateTokens(userPrompt) > promptCap) {
             trimmed = true
             compactTextToTokenLimit(userPrompt, promptCap)

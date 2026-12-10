@@ -106,6 +106,12 @@ fun SettingsScreen(
         if (uri != null) viewModel.importBackupJsonFromUri(uri)
     }
 
+    val exportDiagLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri != null) viewModel.exportDiagnosticsToUri(uri)
+    }
+
     LaunchedEffect(Unit) {
         viewModel.refreshDiagnostics()
     }
@@ -181,7 +187,8 @@ fun SettingsScreen(
                             installedModels.forEach { model ->
                                 val isLoaded = engineMetrics.loadedModelPath == model.absolutePath &&
                                     engineMetrics.phase == EnginePhase.READY
-                                val shaPrefix = uiState.shaPreviewByFile[model.fileName]
+                                val shaPrefix = uiState.shaPreviewByFile[model.fileName] ?: model.sha256Short.takeIf { it.isNotBlank() }
+                                val checksumMsg = uiState.checksumStatusByFile[model.fileName]
                                 Surface(
                                     shape = MaterialTheme.shapes.small,
                                     color = MaterialTheme.colorScheme.surface
@@ -195,6 +202,9 @@ fun SettingsScreen(
                                                         if (shaPrefix != null) " • sha256:$shaPrefix…" else "",
                                                     style = MaterialTheme.typography.labelSmall
                                                 )
+                                                if (checksumMsg != null) {
+                                                    Text(checksumMsg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.secondary)
+                                                }
                                             }
                                             if (isLoaded) {
                                                 Icon(Icons.Default.CheckCircle, contentDescription = "Loaded", tint = MaterialTheme.colorScheme.secondary)
@@ -439,10 +449,29 @@ fun SettingsScreen(
                         Text("RAM: ${engineMetrics.availableRamMb} MB free / ${engineMetrics.totalRamMb} MB total")
                         Text("Internal Storage Free: ${"%.2f".format(viewModel.availableStorageGb())} GB")
                         Text("Engine Phase: ${engineMetrics.phase.name} • Backend: ${engineMetrics.activeBackend}")
-                        Text("Last TTFT: ${engineMetrics.lastTtftMs} ms • Speed: ${"%.1f".format(engineMetrics.lastTokensPerSec)} tok/s")
+                        Text("Context Window: ${engineMetrics.contextWindowTokens} tok • Prefill/Decode: ${engineMetrics.lastPrefillTokens}/${engineMetrics.lastDecodeTokens} tok")
+                        Text("Last TTFT: ${engineMetrics.lastTtftMs} ms • Speed: ${"%.1f".format(engineMetrics.lastTokensPerSec)} tok/s (${engineMetrics.telemetrySource})")
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = { exportDiagLauncher.launch("pocketpal_diagnostics.txt") }) {
+                                Text("Export Diagnostics")
+                            }
+                            if (uiState.lastCrashSummary != null) {
+                                TextButton(onClick = { viewModel.dismissCrashReport() }) {
+                                    Text("Clear Crash Note")
+                                }
+                            }
+                        }
+                        uiState.lastCrashSummary?.let { crash ->
+                            Text(
+                                "Last Crash Recovered:\n${crash.lines().take(4).joinToString("\n")}",
+                                fontFamily = JetBrainsMonoFontFamily,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
                         if (engineMetrics.recentLogs.isNotEmpty()) {
                             HorizontalDivider()
-                            Text("Recent Engine Logs:", style = MaterialTheme.typography.labelLarge)
+                            Text("Persistent Engine Logs:", style = MaterialTheme.typography.labelLarge)
                             engineMetrics.recentLogs.take(6).forEach { log ->
                                 Text(log, fontFamily = JetBrainsMonoFontFamily, style = MaterialTheme.typography.bodySmall)
                             }

@@ -37,18 +37,38 @@ class PocketPalApplication : Application() {
     val memoryRetriever: MemoryRetriever by lazy { MemoryRetriever(memoryRepository) }
     val learningEngine: LearningEngine by lazy { LearningEngine(memoryRepository) }
 
+    val diagnosticLogger: com.example.diagnostics.DiagnosticLogger by lazy {
+        com.example.diagnostics.DiagnosticLogger(this)
+    }
     val modelManager: ModelManager by lazy { ModelManager(this, httpClient) }
-    val inferenceEngine: LocalInferenceEngine by lazy { LocalInferenceEngine(this) }
+    val inferenceEngine: LocalInferenceEngine by lazy { LocalInferenceEngine(this, diagnosticLogger) }
     val webResearchService: WebResearchService by lazy { WebResearchService(this, httpClient) }
     val projectWorkspaceManager: ProjectWorkspaceManager by lazy {
         ProjectWorkspaceManager(this, database.projectDao())
     }
     val backupManager: BackupManager by lazy {
-        BackupManager(this, memoryRepository, database.chatDao(), database.trainingDao())
+        BackupManager(
+            context = this,
+            memoryRepository = memoryRepository,
+            chatDao = database.chatDao(),
+            trainingDao = database.trainingDao(),
+            database = database,
+            projectDao = database.projectDao(),
+            settingsStore = settingsStore
+        )
     }
 
     override fun onCreate() {
         super.onCreate()
+        com.example.diagnostics.DiagnosticLogger.installCrashHandler(diagnosticLogger) {
+            val m = inferenceEngine.metrics.value
+            "phase=${m.phase}, model=${m.loadedModelName}, backend=${m.activeBackend}, window=${m.contextWindowTokens}"
+        }
+        appScope.launch {
+            settingsStore.settingsFlow.collect { s ->
+                diagnosticLogger.includeSensitiveLogs = s.includeSensitiveLogs
+            }
+        }
         appScope.launch {
             projectWorkspaceManager.ensureStarterProjectIfEmpty()
         }

@@ -8,6 +8,10 @@ plugins {
   alias(libs.plugins.google.services)
 }
 
+ksp {
+  arg("room.schemaLocation", "$projectDir/schemas")
+}
+
 android {
   namespace = "com.example"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
@@ -16,8 +20,8 @@ android {
     applicationId = "com.aistudio.pocketpal.k8m3qx"
     minSdk = 24
     targetSdk = 36
-    versionCode = 6
-    versionName = "6.0"
+    versionCode = 7
+    versionName = "7.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -110,12 +114,15 @@ dependencies {
   implementation(libs.androidx.navigation.compose)
   implementation(libs.androidx.room.ktx)
   implementation(libs.androidx.room.runtime)
+  implementation(libs.cssparser)
+  implementation(libs.jsoup)
   implementation(libs.litertlm.android)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.logging.interceptor)
   implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
+  implementation(libs.rhino)
   // Unused template dependencies commented out for smaller APK & faster builds:
   // implementation(libs.converter.moshi)
   // implementation(libs.firebase.ai)

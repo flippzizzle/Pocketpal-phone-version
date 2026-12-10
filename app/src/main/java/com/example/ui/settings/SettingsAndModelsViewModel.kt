@@ -23,6 +23,8 @@ import kotlinx.coroutines.launch
 data class SettingsUiState(
     val statusBanner: String? = null,
     val shaPreviewByFile: Map<String, String> = emptyMap(),
+    val checksumStatusByFile: Map<String, String> = emptyMap(),
+    val lastCrashSummary: String? = null,
     val parentalUnlocked: Boolean = false
 )
 
@@ -42,6 +44,7 @@ class SettingsAndModelsViewModel(private val app: PocketPalApplication) : ViewMo
     fun refreshDiagnostics() {
         app.inferenceEngine.refreshSystemMemory()
         app.modelManager.refreshInstalledModels()
+        _uiState.update { it.copy(lastCrashSummary = app.diagnosticLogger.readCrashSummary()) }
     }
 
     fun availableStorageGb(): Float {
@@ -106,11 +109,15 @@ class SettingsAndModelsViewModel(private val app: PocketPalApplication) : ViewMo
         }
     }
 
-    fun verifyChecksum(model: InstalledModelInfo) {
+    fun verifyChecksum(model: InstalledModelInfo, expectedSha256: String? = null) {
         viewModelScope.launch {
-            val prefix = app.modelManager.computeSha256Prefix(model.absolutePath)
+            val result = app.modelManager.verifyModelIntegrity(model.absolutePath, expectedSha256)
             _uiState.update {
-                it.copy(shaPreviewByFile = it.shaPreviewByFile + (model.fileName to prefix))
+                it.copy(
+                    shaPreviewByFile = it.shaPreviewByFile + (model.fileName to result.sha256Full.take(16)),
+                    checksumStatusByFile = it.checksumStatusByFile + (model.fileName to result.message),
+                    statusBanner = "${model.displayName}: ${result.message}"
+                )
             }
         }
     }
@@ -124,7 +131,24 @@ class SettingsAndModelsViewModel(private val app: PocketPalApplication) : ViewMo
     }
 
     fun updateBackend(b: InferenceBackendPref) {
-        viewModelScope.launch { app.settingsStore.updateBackend(b) }
+        viewModelScope.launch {
+            app.settingsStore.updateBackend(b)
+            val current = app.inferenceEngine.metrics.value
+            val loadedPath = current.loadedModelPath
+            if (loadedPath != null && current.loadedBackendPref != b) {
+                _uiState.update { it.copy(statusBanner = "Switching backend to ${b.label}...") }
+                val res = app.inferenceEngine.loadModel(loadedPath, current.loadedModelName, b)
+                res.onSuccess {
+                    _uiState.update {
+                        it.copy(statusBanner = "Reloaded ${current.loadedModelName} on ${app.inferenceEngine.metrics.value.activeBackend}.")
+                    }
+                }.onFailure { err ->
+                    _uiState.update { it.copy(statusBanner = "Backend switch failed: ${err.message}") }
+                }
+            } else {
+                _uiState.update { it.copy(statusBanner = "Inference backend preference set to ${b.label}.") }
+            }
+        }
     }
 
     fun updateSampler(temp: Float, topK: Int, topP: Float, maxCtx: Int) {
@@ -205,16 +229,36 @@ class SettingsAndModelsViewModel(private val app: PocketPalApplication) : ViewMo
         viewModelScope.launch {
             val res = app.backupManager.importBackupFromUri(uri)
             res.onSuccess { summary ->
-                val sig = if (summary.checksumVerified) "checksum verified" else "no checksum"
                 _uiState.update {
                     it.copy(
-                        statusBanner = "Restored ${summary.importedMemories} memories, ${summary.importedLessons} lessons ($sig)."
+                        statusBanner = "Checksum verified: restored ${summary.importedMemories} memories, " +
+                            "${summary.importedLessons} lessons, ${summary.importedConversations} chats, " +
+                            "${summary.importedProjects} projects."
                     )
                 }
             }.onFailure { err ->
-                _uiState.update { it.copy(statusBanner = "Restore failed: ${err.message}") }
+                _uiState.update { it.copy(statusBanner = "Restore rejected: ${err.message}") }
             }
         }
+    }
+
+    fun exportDiagnosticsToUri(uri: Uri) {
+        viewModelScope.launch {
+            val m = app.inferenceEngine.metrics.value
+            val summary = "Version=${com.example.BuildConfig.VERSION_NAME}, Phase=${m.phase}, Model=${m.loadedModelName}, Backend=${m.activeBackend}, Window=${m.contextWindowTokens}, Prefill=${m.lastPrefillTokens}, Decode=${m.lastDecodeTokens}, Telemetry=${m.telemetrySource}"
+            val report = app.diagnosticLogger.exportReport(summary)
+            val res = app.backupManager.writeToUri(uri, report)
+            _uiState.update {
+                it.copy(
+                    statusBanner = if (res.isSuccess) "Exported crash-resilient diagnostic log." else "Export failed: ${res.exceptionOrNull()?.message}"
+                )
+            }
+        }
+    }
+
+    fun dismissCrashReport() {
+        app.diagnosticLogger.clearCrashSummary()
+        _uiState.update { it.copy(lastCrashSummary = null) }
     }
 
     fun dismissBanner() {

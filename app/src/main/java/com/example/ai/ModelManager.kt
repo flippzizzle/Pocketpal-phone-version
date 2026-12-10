@@ -32,8 +32,29 @@ data class CatalogModel(
     val approxBytes: Long,
     val recommendedRamGb: Int,
     val description: String,
+    val expectedSha256: String? = null,
     val isRecommendedForS25Ultra: Boolean = false
 )
+
+enum class ChecksumStatus {
+    VERIFIED_MATCH,
+    COMPUTED_UNVERIFIED,
+    MISMATCH,
+    INVALID_PAYLOAD
+}
+
+data class ModelIntegrityResult(
+    val filePath: String,
+    val sha256Full: String,
+    val expectedSha256: String?,
+    val sizeBytes: Long,
+    val headerValid: Boolean,
+    val status: ChecksumStatus,
+    val message: String
+) {
+    val isAcceptable: Boolean
+        get() = headerValid && status != ChecksumStatus.MISMATCH && status != ChecksumStatus.INVALID_PAYLOAD
+}
 
 data class InstalledModelInfo(
     val id: String,
@@ -42,6 +63,7 @@ data class InstalledModelInfo(
     val absolutePath: String,
     val sizeBytes: Long,
     val sha256Short: String = "",
+    val sha256Full: String = "",
     val isCatalogModel: Boolean
 )
 
@@ -129,12 +151,15 @@ class ModelManager(
 
         _installedModels.value = files.map { file ->
             val catalogMatch = catalog.firstOrNull { it.fileName.equals(file.name, ignoreCase = true) }
+            val sidecarSha = readShaSidecar(file.absolutePath).orEmpty()
             InstalledModelInfo(
                 id = catalogMatch?.id ?: "custom:${file.name}",
                 displayName = catalogMatch?.displayName ?: file.name.removeSuffix(".litertlm"),
                 fileName = file.name,
                 absolutePath = file.absolutePath,
                 sizeBytes = file.length(),
+                sha256Short = sidecarSha.take(16),
+                sha256Full = sidecarSha,
                 isCatalogModel = catalogMatch != null
             )
         }
@@ -156,7 +181,10 @@ class ModelManager(
         return stat.availableBytes
     }
 
-    suspend fun importModelFromUri(uri: Uri): Result<InstalledModelInfo> = withContext(Dispatchers.IO) {
+    suspend fun importModelFromUri(
+        uri: Uri,
+        expectedSha256: String? = null
+    ): Result<InstalledModelInfo> = withContext(Dispatchers.IO) {
         val tempHolder = mutableListOf<File>()
         try {
             val rawName = queryDisplayName(uri) ?: "imported_model_${System.currentTimeMillis()}.litertlm"
@@ -207,6 +235,14 @@ class ModelManager(
                 return@withContext Result.failure(IllegalArgumentException("Imported file is too small to be a valid .litertlm model."))
             }
 
+            val catalogExpected = catalog.firstOrNull { it.fileName.equals(fileName, ignoreCase = true) }?.expectedSha256
+            val targetExpected = normalizeSha256OrNull(expectedSha256) ?: normalizeSha256OrNull(catalogExpected)
+            val integrity = verifyModelIntegrity(tempFile.absolutePath, targetExpected)
+            if (!integrity.isAcceptable) {
+                tempFile.delete()
+                return@withContext Result.failure(SecurityException(integrity.message))
+            }
+
             if (destFile.exists()) destFile.delete()
             val moved = tempFile.renameTo(destFile) || runCatching {
                 tempFile.copyTo(destFile, overwrite = true)
@@ -218,6 +254,7 @@ class ModelManager(
                 return@withContext Result.failure(IllegalStateException("Failed to finalize model file in storage."))
             }
 
+            writeShaSidecar(destFile.absolutePath, integrity.sha256Full)
             refreshInstalledModels()
             _downloadState.value = ModelDownloadState()
             val info = _installedModels.value.first { it.fileName == fileName }
@@ -261,12 +298,17 @@ class ModelManager(
                     isDownloading = true
                 )
 
+                var remoteExpectedSha: String? = null
                 httpClient.newCall(requestBuilder.build()).execute().use { response ->
                     if (!response.isSuccessful && response.code != 206) {
                         val msg = "Download failed (HTTP ${response.code}). Ensure internet is connected or import the .litertlm file locally."
                         _downloadState.value = ModelDownloadState(error = msg)
                         return@withContext Result.failure(IllegalStateException(msg))
                     }
+
+                    // Hugging Face LFS responses provide exact file SHA-256 in x-linked-etag / etag
+                    remoteExpectedSha = normalizeSha256OrNull(response.header("x-linked-etag"))
+                        ?: normalizeSha256OrNull(response.header("ETag"))
 
                     val isResume = response.code == 206
                     val contentLen = response.body?.contentLength() ?: -1L
@@ -292,11 +334,20 @@ class ModelManager(
                     }
                 }
 
+                val expectedHash = normalizeSha256OrNull(model.expectedSha256) ?: remoteExpectedSha
+                val integrity = verifyModelIntegrity(partFile.absolutePath, expectedHash)
+                if (!integrity.isAcceptable) {
+                    partFile.delete()
+                    _downloadState.value = ModelDownloadState(error = integrity.message)
+                    return@withContext Result.failure(SecurityException(integrity.message))
+                }
+
                 if (finalFile.exists()) finalFile.delete()
                 if (!partFile.renameTo(finalFile)) {
                     return@withContext Result.failure(IllegalStateException("Could not save downloaded model file."))
                 }
 
+                writeShaSidecar(finalFile.absolutePath, integrity.sha256Full)
                 refreshInstalledModels()
                 _downloadState.value = ModelDownloadState()
                 val installed = _installedModels.value.first { it.fileName == model.fileName }
@@ -318,7 +369,72 @@ class ModelManager(
         activeDownloadJob = null
     }
 
-    suspend fun computeSha256Prefix(filePath: String): String = withContext(Dispatchers.IO) {
+    suspend fun verifyModelIntegrity(
+        filePath: String,
+        expectedSha256: String? = null
+    ): ModelIntegrityResult = withContext(Dispatchers.IO) {
+        val file = File(filePath)
+        if (!file.exists() || !file.isFile || file.length() <= 0L) {
+            return@withContext ModelIntegrityResult(
+                filePath = filePath,
+                sha256Full = "",
+                expectedSha256 = expectedSha256,
+                sizeBytes = 0L,
+                headerValid = false,
+                status = ChecksumStatus.INVALID_PAYLOAD,
+                message = "Model file missing or empty at $filePath"
+            )
+        }
+
+        val headerValid = hasPlausibleModelHeader(file)
+        if (!headerValid) {
+            return@withContext ModelIntegrityResult(
+                filePath = filePath,
+                sha256Full = computeSha256Full(filePath),
+                expectedSha256 = expectedSha256,
+                sizeBytes = file.length(),
+                headerValid = false,
+                status = ChecksumStatus.INVALID_PAYLOAD,
+                message = "Rejected corrupt or non-model payload (HTML/JSON error response detected)."
+            )
+        }
+
+        val actualSha = computeSha256Full(filePath)
+        val normalizedExpected = normalizeSha256OrNull(expectedSha256)
+            ?: normalizeSha256OrNull(
+                catalog.firstOrNull { it.fileName.equals(file.name, ignoreCase = true) }?.expectedSha256
+            )
+
+        if (normalizedExpected != null) {
+            val matched = actualSha.equals(normalizedExpected, ignoreCase = true)
+            return@withContext ModelIntegrityResult(
+                filePath = filePath,
+                sha256Full = actualSha,
+                expectedSha256 = normalizedExpected,
+                sizeBytes = file.length(),
+                headerValid = true,
+                status = if (matched) ChecksumStatus.VERIFIED_MATCH else ChecksumStatus.MISMATCH,
+                message = if (matched) {
+                    "SHA-256 verified match (${actualSha.take(16)}…)"
+                } else {
+                    "SHA-256 checksum mismatch! Expected ${normalizedExpected.take(16)}…, got ${actualSha.take(16)}…"
+                }
+            )
+        }
+
+        writeShaSidecar(filePath, actualSha)
+        ModelIntegrityResult(
+            filePath = filePath,
+            sha256Full = actualSha,
+            expectedSha256 = null,
+            sizeBytes = file.length(),
+            headerValid = true,
+            status = ChecksumStatus.COMPUTED_UNVERIFIED,
+            message = "Payload header valid • SHA-256 computed (${actualSha.take(16)}…), no published hash to compare against."
+        )
+    }
+
+    suspend fun computeSha256Full(filePath: String): String = withContext(Dispatchers.IO) {
         runCatching {
             val digest = MessageDigest.getInstance("SHA-256")
             val buffer = ByteArray(1024 * 1024)
@@ -328,17 +444,56 @@ class ModelManager(
                     digest.update(buffer, 0, read)
                 }
             }
-            digest.digest().take(8).joinToString("") { "%02x".format(it) }
+            digest.digest().joinToString("") { "%02x".format(it) }
         }.getOrDefault("unavailable")
+    }
+
+    suspend fun computeSha256Prefix(filePath: String): String {
+        val full = computeSha256Full(filePath)
+        return if (full == "unavailable") full else full.take(16)
     }
 
     fun deleteModel(fileName: String): Boolean {
         val target = File(modelsDir, fileName)
         val part = File(modelsDir, "$fileName.part")
+        val sidecar = File(modelsDir, "$fileName.sha256")
         part.delete()
+        sidecar.delete()
         val deleted = !target.exists() || target.delete()
         refreshInstalledModels()
         return deleted
+    }
+
+    private fun hasPlausibleModelHeader(file: File): Boolean {
+        if (file.length() < 16L) return false
+        val prefixBytes = ByteArray(minOf(256, file.length().toInt()))
+        FileInputStream(file).use { input ->
+            val read = input.read(prefixBytes)
+            if (read <= 0) return false
+        }
+        val text = String(prefixBytes, Charsets.UTF_8).trimStart().lowercase()
+        if (text.startsWith("<!doctype") || text.startsWith("<html") || text.startsWith("{\"error") || text.startsWith("access denied")) {
+            return false
+        }
+        return true
+    }
+
+    private fun normalizeSha256OrNull(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val cleaned = raw.trim().removeSurrounding("\"").removePrefix("W/").removeSurrounding("\"").lowercase()
+        return if (cleaned.length == 64 && cleaned.all { it in '0'..'9' || it in 'a'..'f' }) cleaned else null
+    }
+
+    private fun writeShaSidecar(modelPath: String, sha256Full: String) {
+        if (sha256Full.length == 64) {
+            runCatching { File("$modelPath.sha256").writeText(sha256Full, Charsets.UTF_8) }
+        }
+    }
+
+    private fun readShaSidecar(modelPath: String): String? {
+        val f = File("$modelPath.sha256")
+        if (!f.exists()) return null
+        return normalizeSha256OrNull(runCatching { f.readText(Charsets.UTF_8) }.getOrNull())
     }
 
     private fun queryDisplayName(uri: Uri): String? {

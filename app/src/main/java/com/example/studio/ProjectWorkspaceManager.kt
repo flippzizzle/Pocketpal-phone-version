@@ -9,6 +9,7 @@ import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -38,6 +39,8 @@ class ProjectWorkspaceManager(
     companion object {
         private const val DEBUG_HISTORY_FILE = ".pocketpal_debug_history.json"
         private const val CHECKPOINTS_DIR = ".pocketpal_checkpoints"
+        private const val TX_JOURNAL_FILE = ".pocketpal_tx_journal.json"
+        private const val TX_STAGE_DIR = ".pocketpal_tx_stage"
         private const val MAX_CHECKPOINTS_PER_PROJECT = 15
     }
 
@@ -46,6 +49,7 @@ class ProjectWorkspaceManager(
     val projectsFlow: Flow<List<CodingProjectEntity>> = projectDao.observeProjects()
 
     suspend fun ensureStarterProjectIfEmpty() = withContext(Dispatchers.IO) {
+        recoverInterruptedTransactions()
         if (projectDao.getProjectsOnce().isEmpty()) {
             createProject(
                 name = "Star Runner",
@@ -53,6 +57,67 @@ class ProjectWorkspaceManager(
                 template = ProjectTemplate.ARCADE
             )
         }
+    }
+
+    suspend fun recoverInterruptedTransactions(): Int = withContext(Dispatchers.IO) {
+        var recoveredCount = 0
+        projectsRoot.listFiles { f -> f.isDirectory }?.forEach { dir ->
+            if (recoverDirIfInterrupted(dir)) recoveredCount++
+        }
+        recoveredCount
+    }
+
+    fun hasInterruptedTransaction(project: CodingProjectEntity): Boolean {
+        val dir = File(projectsRoot, project.rootDirName)
+        val journal = File(dir, TX_JOURNAL_FILE)
+        if (!journal.exists()) return false
+        return runCatching {
+            val state = JSONObject(journal.readText()).optString("state", "")
+            state == "PREPARING" || state == "STAGED" || state == "COMMITTING"
+        }.getOrDefault(false)
+    }
+
+    suspend fun recoverProjectIfInterrupted(project: CodingProjectEntity): Boolean = withContext(Dispatchers.IO) {
+        recoverDirIfInterrupted(File(projectsRoot, project.rootDirName))
+    }
+
+    private fun recoverDirIfInterrupted(projectDir: File): Boolean {
+        val journalFile = File(projectDir, TX_JOURNAL_FILE)
+        if (!journalFile.exists()) return false
+        val root = runCatching { JSONObject(journalFile.readText()) }.getOrNull() ?: run {
+            journalFile.delete()
+            return false
+        }
+        val state = root.optString("state", "")
+        val txId = root.optString("txId", "")
+        if (state != "PREPARING" && state != "STAGED" && state != "COMMITTING") {
+            if (txId.isNotBlank()) File(projectDir, "$TX_STAGE_DIR/$txId").deleteRecursively()
+            journalFile.delete()
+            return false
+        }
+
+        val originalFiles = jsonArrayToList(root.optJSONArray("originalFiles")).toSet()
+        val backupDir = File(projectDir, "$TX_STAGE_DIR/$txId/backup")
+
+        // Delete any visible files not present before the interrupted transaction
+        projectDir.listFiles()?.forEach { f ->
+            if (f.isFile && !f.name.startsWith(".") && f.name !in originalFiles) {
+                f.delete()
+            }
+        }
+        // Restore every original file from staged backup if available
+        if (backupDir.exists()) {
+            backupDir.listFiles()?.forEach { bf ->
+                if (bf.isFile && WebCodeValidator.isValidSafeFileName(bf.name)) {
+                    writeAtomicText(File(projectDir, bf.name), bf.readText(Charsets.UTF_8))
+                }
+            }
+        }
+        if (txId.isNotBlank()) {
+            File(projectDir, "$TX_STAGE_DIR/$txId").deleteRecursively()
+        }
+        journalFile.delete()
+        return true
     }
 
     suspend fun createProject(
@@ -138,45 +203,121 @@ class ProjectWorkspaceManager(
         entity.copy(id = id)
     }
 
-    suspend fun writeMultipleFiles(project: CodingProjectEntity, files: Map<String, String>) = withContext(Dispatchers.IO) {
-        for ((fileName, content) in files) {
-            val file = safeResolve(project, fileName) ?: continue
-            file.parentFile?.mkdirs()
-            val normalizedText = if (fileName.endsWith(".sh") || fileName.endsWith(".py")) {
-                content.replace("\r\n", "\n")
-            } else {
-                content
+    /**
+     * Crash-safe and cancellation-safe transactional multi-file commit with a persistent recovery journal.
+     */
+    private suspend fun executeWithTransaction(
+        project: CodingProjectEntity,
+        filesToWrite: Map<String, String>,
+        deleteUnlisted: Boolean,
+        beforeWriteHook: (suspend () -> Unit)? = null
+    ) = withContext(Dispatchers.IO) {
+        val projectDir = File(projectsRoot, project.rootDirName).apply { mkdirs() }
+        recoverDirIfInterrupted(projectDir)
+
+        val txId = "tx_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
+        val stageRoot = File(projectDir, "$TX_STAGE_DIR/$txId")
+        val backupDir = File(stageRoot, "backup").apply { mkdirs() }
+        val journalFile = File(projectDir, TX_JOURNAL_FILE)
+
+        val originalFiles = projectDir.listFiles()
+            ?.filter { it.isFile && !it.name.startsWith(".") }
+            ?.map { it.name }
+            .orEmpty()
+
+        try {
+            // 1. Snapshot all original visible files into backup directory
+            originalFiles.forEach { origName ->
+                val src = File(projectDir, origName)
+                if (src.exists()) {
+                    writeAtomicText(File(backupDir, origName), src.readText(Charsets.UTF_8))
+                }
             }
-            writeAtomicText(file, normalizedText)
+
+            fun writeJournal(state: String) {
+                val j = JSONObject().apply {
+                    put("txId", txId)
+                    put("state", state)
+                    put("deleteUnlisted", deleteUnlisted)
+                    put("originalFiles", JSONArray(originalFiles))
+                    put("targetFiles", JSONArray(filesToWrite.keys.toList()))
+                    put("createdAt", System.currentTimeMillis())
+                }
+                writeAtomicText(journalFile, j.toString())
+            }
+
+            // 2. Persist STAGED -> COMMITTING journal transitions
+            writeJournal("STAGED")
+            writeJournal("COMMITTING")
+
+            if (deleteUnlisted) {
+                projectDir.listFiles()?.forEach { f ->
+                    if (f.isFile && !f.name.startsWith(".") && f.name !in filesToWrite.keys) {
+                        f.delete()
+                    }
+                }
+            }
+
+            for ((fileName, content) in filesToWrite) {
+                val file = safeResolve(project, fileName) ?: continue
+                file.parentFile?.mkdirs()
+                val normalizedText = if (fileName.endsWith(".sh") || fileName.endsWith(".py")) {
+                    content.replace("\r\n", "\n")
+                } else {
+                    content
+                }
+                writeAtomicText(file, normalizedText)
+                beforeWriteHook?.invoke()
+            }
+
+            projectDao.update(project.copy(updatedAt = System.currentTimeMillis()))
+
+            // 3. Clean commit cleanup
+            stageRoot.deleteRecursively()
+            journalFile.delete()
+        } catch (t: Throwable) {
+            withContext(NonCancellable) {
+                recoverDirIfInterrupted(projectDir)
+            }
+            throw t
         }
-        projectDao.update(project.copy(updatedAt = System.currentTimeMillis()))
     }
+
+    suspend fun writeMultipleFiles(
+        project: CodingProjectEntity,
+        files: Map<String, String>,
+        perFileTestHook: (suspend () -> Unit)? = null
+    ) = executeWithTransaction(
+        project = project,
+        filesToWrite = files,
+        deleteUnlisted = false,
+        beforeWriteHook = perFileTestHook
+    )
+
+    suspend fun writeMultipleFiles(project: CodingProjectEntity, files: Map<String, String>) =
+        writeMultipleFiles(project, files, perFileTestHook = null)
 
     /**
      * Replaces all visible project files cleanly (removing leftover starter files that are not part
      * of the newly generated project bundle while keeping checkpoints & debug history intact).
      */
-    suspend fun replaceAllProjectFiles(project: CodingProjectEntity, files: Map<String, String>) = withContext(Dispatchers.IO) {
-        val dir = File(projectsRoot, project.rootDirName)
-        if (dir.exists()) {
-            dir.listFiles()?.forEach { f ->
-                if (f.isFile && !f.name.startsWith(".") && f.name !in files.keys) {
-                    f.delete()
-                }
-            }
-        }
-        writeMultipleFiles(project, files)
-    }
+    suspend fun replaceAllProjectFiles(project: CodingProjectEntity, files: Map<String, String>) =
+        executeWithTransaction(
+            project = project,
+            filesToWrite = files,
+            deleteUnlisted = true
+        )
 
     /**
      * Validates candidate files, creates a complete project checkpoint first,
-     * and commits the file updates atomically.
+     * and commits the file updates atomically with persistent journal recovery.
      */
     suspend fun applyTransactionalChanges(
         project: CodingProjectEntity,
         updatedFiles: Map<String, String>,
         checkpointReason: String
     ): Result<ProjectCheckpoint> = withContext(Dispatchers.IO) {
+        recoverDirIfInterrupted(File(projectsRoot, project.rootDirName))
         val currentMap = readAllProjectFiles(project).toMutableMap()
         updatedFiles.forEach { (name, content) ->
             if (!WebCodeValidator.isValidSafeFileName(name)) {
@@ -198,6 +339,7 @@ class ProjectWorkspaceManager(
     }
 
     suspend fun createCheckpoint(project: CodingProjectEntity, reason: String): ProjectCheckpoint = withContext(Dispatchers.IO) {
+        recoverDirIfInterrupted(File(projectsRoot, project.rootDirName))
         val currentFiles = readAllProjectFiles(project)
         val cpId = "cp_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
         val now = System.currentTimeMillis()
@@ -247,24 +389,57 @@ class ProjectWorkspaceManager(
             ?: emptyList()
     }
 
-    suspend fun rollbackToCheckpoint(project: CodingProjectEntity, checkpointId: String): Boolean = withContext(Dispatchers.IO) {
-        val cp = listCheckpoints(project).firstOrNull { it.id == checkpointId } ?: return@withContext false
+    suspend fun rollbackToCheckpoint(project: CodingProjectEntity, checkpointId: String): Boolean = withContext(NonCancellable + Dispatchers.IO) {
         val projectDir = File(projectsRoot, project.rootDirName)
         if (!projectDir.exists()) return@withContext false
-
-        // Remove any source files created after the checkpoint
-        projectDir.listFiles()?.forEach { f ->
-            if (f.isFile && !f.name.startsWith(".") && f.name !in cp.files.keys) {
-                f.delete()
-            }
-        }
-        // Restore every file from checkpoint snapshot atomically
-        cp.files.forEach { (name, content) ->
-            val target = safeResolve(project, name) ?: return@forEach
-            writeAtomicText(target, content)
-        }
-        projectDao.update(project.copy(updatedAt = System.currentTimeMillis()))
+        recoverDirIfInterrupted(projectDir)
+        val cp = listCheckpoints(project).firstOrNull { it.id == checkpointId } ?: return@withContext false
+        executeWithTransaction(
+            project = project,
+            filesToWrite = cp.files,
+            deleteUnlisted = true
+        )
         true
+    }
+
+    suspend fun saveRepairTaskState(project: CodingProjectEntity, state: PersistentRepairTaskState) = withContext(NonCancellable + Dispatchers.IO) {
+        val json = JSONObject().apply {
+            put("taskId", state.taskId)
+            put("taskPrompt", state.taskPrompt)
+            put("phase", state.phase.name)
+            put("readIterationsUsed", state.readIterationsUsed)
+            put("maxReadIterations", state.maxReadIterations)
+            put("repairAttemptsUsed", state.repairAttemptsUsed)
+            put("maxRepairAttempts", state.maxRepairAttempts)
+            put("checkpointId", state.checkpointId)
+            put("targetErrorSignatures", JSONArray(state.targetErrorSignatures))
+            put("resolvedSignatures", JSONArray(state.resolvedSignatures))
+            put("attemptedPatchHashes", JSONArray(state.attemptedPatchHashes))
+            put("updatedAt", state.updatedAt)
+        }.toString()
+        projectDao.updateRepairTaskState(project.id, json, System.currentTimeMillis())
+    }
+
+    suspend fun loadRepairTaskState(project: CodingProjectEntity): PersistentRepairTaskState? = withContext(Dispatchers.IO) {
+        val raw = projectDao.getById(project.id)?.repairTaskStateJson ?: project.repairTaskStateJson
+        if (raw.isBlank()) return@withContext null
+        runCatching {
+            val obj = JSONObject(raw)
+            PersistentRepairTaskState(
+                taskId = obj.optString("taskId", ""),
+                taskPrompt = obj.optString("taskPrompt", ""),
+                phase = runCatching { RepairPipelinePhase.valueOf(obj.optString("phase")) }.getOrDefault(RepairPipelinePhase.INSPECT),
+                readIterationsUsed = obj.optInt("readIterationsUsed", 0),
+                maxReadIterations = obj.optInt("maxReadIterations", 6),
+                repairAttemptsUsed = obj.optInt("repairAttemptsUsed", 0),
+                maxRepairAttempts = obj.optInt("maxRepairAttempts", 4),
+                checkpointId = obj.optString("checkpointId", ""),
+                targetErrorSignatures = jsonArrayToList(obj.optJSONArray("targetErrorSignatures")),
+                resolvedSignatures = jsonArrayToList(obj.optJSONArray("resolvedSignatures")),
+                attemptedPatchHashes = jsonArrayToList(obj.optJSONArray("attemptedPatchHashes")),
+                updatedAt = obj.optLong("updatedAt", 0L)
+            )
+        }.getOrNull()
     }
 
     private fun pruneOldCheckpoints(project: CodingProjectEntity) {
@@ -479,6 +654,7 @@ class ProjectWorkspaceManager(
     suspend fun listProjectFiles(project: CodingProjectEntity): List<ProjectFileItem> = withContext(Dispatchers.IO) {
         val dir = File(projectsRoot, project.rootDirName)
         if (!dir.exists()) return@withContext emptyList()
+        recoverDirIfInterrupted(dir)
         dir.listFiles()?.filter { it.isFile && !it.name.startsWith(".") }?.sortedWith(
             compareBy<File> { it.name != "index.html" }.thenBy { it.name }
         )?.map {
@@ -496,6 +672,8 @@ class ProjectWorkspaceManager(
     }
 
     suspend fun readFile(project: CodingProjectEntity, fileName: String): String = withContext(Dispatchers.IO) {
+        val dir = File(projectsRoot, project.rootDirName)
+        if (dir.exists()) recoverDirIfInterrupted(dir)
         val file = safeResolve(project, fileName) ?: return@withContext ""
         if (file.exists()) file.readText() else ""
     }
@@ -526,24 +704,24 @@ class ProjectWorkspaceManager(
      */
     suspend fun buildPreviewHtmlWithSourceMap(
         project: CodingProjectEntity,
-        injectDebugBridge: Boolean = true
+        injectDebugBridge: Boolean = true,
+        verificationToken: String = if (injectDebugBridge) UUID.randomUUID().toString().replace("-", "") else ""
     ): PreviewBundleResult = withContext(Dispatchers.IO) {
         val dir = File(projectsRoot, project.rootDirName)
+        recoverDirIfInterrupted(dir)
         val indexFile = File(dir, "index.html")
         if (!indexFile.exists()) {
             val inspectorHtml = buildNativeInspectorHtml(project, dir)
-            return@withContext PreviewBundleResult(inspectorHtml, emptyList())
+            return@withContext PreviewBundleResult(inspectorHtml, emptyList(), verificationToken)
         }
 
         val rawHtml = indexFile.readText()
         val mappings = mutableListOf<SourceLineMapping>()
         val combined = StringBuilder()
 
-        // Helper to count current 1-based line number in combined buffer
         fun currentLine(): Int = combined.count { it == '\n' } + 1
 
         var workingHtml = rawHtml
-        // Suppress favicon.ico network requests cleanly unless already specified (inline so index.html line numbers stay exact)
         if (!workingHtml.contains("rel=\"icon\"", ignoreCase = true) &&
             !workingHtml.contains("rel='icon'", ignoreCase = true)
         ) {
@@ -556,21 +734,84 @@ class ProjectWorkspaceManager(
         }
 
         if (injectDebugBridge) {
+            val bridgeToken = verificationToken.ifBlank { UUID.randomUUID().toString().replace("-", "") }
             val bridgeScript = """
                 <script>
-                (function() {
-                    window.__pocketpalErrors = [];
-                    window.__pocketpalFrameTickOk = false;
+                (function(TOKEN) {
+                    var ppErrors = [];
+                    var ppRafCount = 0;
+                    var ppStartedAt = Date.now();
+                    var ppReportSent = false;
+
                     function notify(level, msg, lineNo) {
                         var text = String(msg || '');
                         if (text.toLowerCase().indexOf('favicon.ico') !== -1) return;
                         if (level === 'ERROR') {
-                            window.__pocketpalErrors.push({ message: text, line: lineNo || null });
+                            ppErrors.push({ message: text, line: lineNo || null });
                         }
                         if (window.PocketPalDebug && window.PocketPalDebug.postLog) {
                             window.PocketPalDebug.postLog(level, text, lineNo ? ('line ' + lineNo) : 'runtime');
                         }
                     }
+
+                    function isAllowedOfflineUrl(url) {
+                        var s = String(url || '').trim();
+                        if (!s || s.indexOf('data:') === 0 || s.indexOf('blob:') === 0) return true;
+                        if (s.indexOf('https://pocketpal.local/') === 0) return true;
+                        if (s.indexOf('http://') === 0 || s.indexOf('https://') === 0 || s.indexOf('ws://') === 0 || s.indexOf('wss://') === 0 || s.indexOf('//') === 0) {
+                            return false;
+                        }
+                        return true;
+                    }
+
+                    // Strict offline preview isolation against external network calls
+                    if (typeof window.fetch === 'function') {
+                        var origFetch = window.fetch;
+                        window.fetch = function(input, init) {
+                            var url = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
+                            if (!isAllowedOfflineUrl(url)) {
+                                notify('ERROR', 'Blocked external fetch in offline sandbox: ' + url, null);
+                                return Promise.reject(new Error('Offline sandbox blocked external network request'));
+                            }
+                            return origFetch.apply(this, arguments);
+                        };
+                    }
+                    if (typeof window.XMLHttpRequest === 'function') {
+                        var origXhrOpen = XMLHttpRequest.prototype.open;
+                        XMLHttpRequest.prototype.open = function(method, url) {
+                            if (!isAllowedOfflineUrl(url)) {
+                                notify('ERROR', 'Blocked external XHR in offline sandbox: ' + url, null);
+                                throw new Error('Offline sandbox blocked external network request');
+                            }
+                            return origXhrOpen.apply(this, arguments);
+                        };
+                    }
+                    if (typeof window.WebSocket === 'function') {
+                        var OrigWS = window.WebSocket;
+                        window.WebSocket = function(url) {
+                            if (!isAllowedOfflineUrl(url)) {
+                                notify('ERROR', 'Blocked external WebSocket in offline sandbox: ' + url, null);
+                                throw new Error('Offline sandbox blocked WebSocket');
+                            }
+                            return new OrigWS(url);
+                        };
+                    }
+                    if (typeof window.EventSource === 'function') {
+                        window.EventSource = function(url) {
+                            notify('ERROR', 'Blocked EventSource in offline sandbox: ' + url, null);
+                            throw new Error('Offline sandbox blocked EventSource');
+                        };
+                    }
+                    if (navigator && typeof navigator.sendBeacon === 'function') {
+                        navigator.sendBeacon = function(url) {
+                            if (!isAllowedOfflineUrl(url)) {
+                                notify('ERROR', 'Blocked sendBeacon in offline sandbox: ' + url, null);
+                                return false;
+                            }
+                            return false;
+                        };
+                    }
+
                     window.addEventListener('error', function(e) {
                         notify('ERROR', (e.message || 'Script error') + ' (line ' + (e.lineno || '?') + ')', e.lineno || null);
                     });
@@ -588,34 +829,26 @@ class ProjectWorkspaceManager(
                         notify('ERROR', Array.prototype.slice.call(arguments).join(' '), null);
                         origError.apply(console, arguments);
                     };
+
                     if (typeof requestAnimationFrame === 'function') {
-                        requestAnimationFrame(function() {
-                            requestAnimationFrame(function() {
-                                window.__pocketpalFrameTickOk = true;
-                            });
-                        });
-                    } else {
-                        window.__pocketpalFrameTickOk = true;
+                        var countRaf = function() {
+                            ppRafCount++;
+                            if (ppRafCount < 240) requestAnimationFrame(countRaf);
+                        };
+                        requestAnimationFrame(countRaf);
                     }
-                    // Lightweight safe input smoke exercise to surface keydown handler bugs before verification completes
-                    setTimeout(function() {
-                        try {
-                            window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', code: 'ArrowRight', bubbles: true }));
-                            window.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowRight', code: 'ArrowRight', bubbles: true }));
-                        } catch (_) {}
-                    }, 160);
-                    window.__pocketpalCheckStateNow = function() {
+
+                    function inspectCanvases() {
                         var canvases = Array.prototype.slice.call(document.querySelectorAll('canvas'));
                         var nonZero = 0;
                         var ctxOk = true;
                         var painted = canvases.length === 0;
+                        var pixelHash = 2166136261;
                         for (var i = 0; i < canvases.length; i++) {
                             var c = canvases[i];
                             var cw = c.width || c.clientWidth || 0;
                             var ch = c.height || c.clientHeight || 0;
-                            if (cw > 0 && ch > 0) {
-                                nonZero++;
-                            }
+                            if (cw > 0 && ch > 0) nonZero++;
                             try {
                                 var g2d = c.getContext('2d');
                                 if (g2d) {
@@ -625,10 +858,10 @@ class ProjectWorkspaceManager(
                                         var nonEmpty = false;
                                         var firstR = d[0], firstG = d[1], firstB = d[2], firstA = d[3];
                                         for (var p = 0; p < d.length; p += 16) {
+                                            pixelHash = ((pixelHash ^ d[p] ^ (d[p + 1] << 8) ^ (d[p + 2] << 16)) * 16777619) >>> 0;
                                             if (d[p + 3] > 0) nonEmpty = true;
                                             if (d[p] !== firstR || d[p + 1] !== firstG || d[p + 2] !== firstB || d[p + 3] !== firstA) {
                                                 painted = true;
-                                                break;
                                             }
                                         }
                                         if (nonEmpty && (firstR !== 0 || firstG !== 0 || firstB !== 0)) painted = true;
@@ -642,21 +875,132 @@ class ProjectWorkspaceManager(
                                 ctxOk = false;
                             }
                         }
-                        var bodyLen = document.body ? document.body.querySelectorAll('*').length : 0;
-                        var textLen = document.body && document.body.innerText ? document.body.innerText.trim().length : 0;
-                        return JSON.stringify({
-                            readyState: document.readyState,
-                            domNodeCount: bodyLen + (textLen > 0 ? 1 : 0),
+                        return {
                             canvasCount: canvases.length,
                             nonZeroCanvasCount: nonZero,
                             context2dOk: ctxOk,
                             canvasPainted: painted,
-                            frameTickOk: Boolean(window.__pocketpalFrameTickOk),
-                            errorCount: window.__pocketpalErrors.length,
-                            errors: window.__pocketpalErrors.slice(0, 12)
+                            pixelHash: pixelHash,
+                            canvases: canvases
+                        };
+                    }
+
+                    function domSnapshotSignature() {
+                        var body = document.body;
+                        if (!body) return '0|';
+                        var text = (body.innerText || '').trim().slice(0, 300);
+                        var count = body.querySelectorAll('*').length;
+                        return count + '|' + text;
+                    }
+
+                    function exerciseControls() {
+                        var controlsTested = 0;
+                        var interactions = 0;
+                        var btns = Array.prototype.slice.call(document.querySelectorAll('button, [data-key], [role="button"], input[type="button"], input[type="submit"]'));
+                        for (var i = 0; i < Math.min(btns.length, 4); i++) {
+                            var b = btns[i];
+                            if (b.hidden || b.disabled) continue;
+                            try {
+                                b.dispatchEvent(new Event('pointerdown', { bubbles: true, cancelable: true }));
+                                b.dispatchEvent(new Event('pointerup', { bubbles: true, cancelable: true }));
+                                if (typeof b.click === 'function') b.click();
+                                controlsTested++;
+                                interactions += 2;
+                            } catch (_) {}
+                        }
+                        var textInputs = Array.prototype.slice.call(document.querySelectorAll('input[type="text"], input:not([type]), textarea'));
+                        for (var j = 0; j < Math.min(textInputs.length, 2); j++) {
+                            var inp = textInputs[j];
+                            try {
+                                inp.value = 'PocketPalTest';
+                                inp.dispatchEvent(new Event('input', { bubbles: true }));
+                                inp.dispatchEvent(new Event('change', { bubbles: true }));
+                                controlsTested++;
+                                interactions++;
+                            } catch (_) {}
+                        }
+                        var canvases = Array.prototype.slice.call(document.querySelectorAll('canvas'));
+                        for (var k = 0; k < Math.min(canvases.length, 2); k++) {
+                            var cv = canvases[k];
+                            var r = cv.getBoundingClientRect ? cv.getBoundingClientRect() : { left: 0, top: 0, width: 160, height: 120 };
+                            var cx = (r.left || 0) + Math.max(10, (r.width || 160) * 0.5);
+                            var cy = (r.top || 0) + Math.max(10, (r.height || 120) * 0.5);
+                            try {
+                                cv.dispatchEvent(new MouseEvent('pointerdown', { clientX: cx, clientY: cy, bubbles: true }));
+                                cv.dispatchEvent(new MouseEvent('pointermove', { clientX: cx + 28, clientY: cy, bubbles: true }));
+                                cv.dispatchEvent(new MouseEvent('pointerup', { clientX: cx + 28, clientY: cy, bubbles: true }));
+                                controlsTested++;
+                                interactions += 3;
+                            } catch (_) {}
+                        }
+                        var keySeq = ['ArrowRight', 'ArrowDown', 'Space', 'KeyZ', 'Enter'];
+                        for (var m = 0; m < keySeq.length; m++) {
+                            try {
+                                window.dispatchEvent(new KeyboardEvent('keydown', { key: keySeq[m], code: keySeq[m], bubbles: true }));
+                                interactions++;
+                            } catch (_) {}
+                        }
+                        setTimeout(function() {
+                            for (var m2 = 0; m2 < keySeq.length; m2++) {
+                                try {
+                                    window.dispatchEvent(new KeyboardEvent('keyup', { key: keySeq[m2], code: keySeq[m2], bubbles: true }));
+                                } catch (_) {}
+                            }
+                        }, 80);
+                        return { controlsTested: controlsTested, interactions: interactions };
+                    }
+
+                    function buildAndDispatchReport(beforeSnap, stats) {
+                        if (ppReportSent) return null;
+                        ppReportSent = true;
+                        var afterCanvas = inspectCanvases();
+                        var afterDom = domSnapshotSignature();
+                        var bodyLen = document.body ? document.body.querySelectorAll('*').length : 0;
+                        var textLen = document.body && document.body.innerText ? document.body.innerText.trim().length : 0;
+                        var payload = JSON.stringify({
+                            token: TOKEN,
+                            readyState: document.readyState,
+                            domNodeCount: bodyLen + (textLen > 0 ? 1 : 0),
+                            canvasCount: afterCanvas.canvasCount,
+                            nonZeroCanvasCount: afterCanvas.nonZeroCanvasCount,
+                            context2dOk: afterCanvas.context2dOk,
+                            canvasPainted: afterCanvas.canvasPainted,
+                            frameTickOk: ppRafCount >= 2 || afterCanvas.canvasCount === 0,
+                            rafFrameCount: ppRafCount,
+                            interactionCount: stats.interactions,
+                            controlsTestedCount: stats.controlsTested,
+                            canvasPixelDelta: afterCanvas.canvasCount > 0 && (afterCanvas.pixelHash !== beforeSnap.pixelHash),
+                            domStateDelta: afterDom !== beforeSnap.domSig,
+                            durationMs: Date.now() - ppStartedAt,
+                            errorCount: ppErrors.length,
+                            errors: ppErrors.slice(0, 12)
                         });
-                    };
-                })();
+                        if (window.PocketPalDebug && window.PocketPalDebug.reportVerification) {
+                            window.PocketPalDebug.reportVerification(TOKEN, payload);
+                        }
+                        return payload;
+                    }
+
+                    function runExtendedVerification() {
+                        var beforeCanvas = inspectCanvases();
+                        var beforeSnap = {
+                            pixelHash: beforeCanvas.pixelHash,
+                            domSig: domSnapshotSignature()
+                        };
+                        var stats = exerciseControls();
+                        setTimeout(function() {
+                            buildAndDispatchReport(beforeSnap, stats);
+                        }, 320);
+                    }
+
+                    // Sealed non-writable verification entry point (prevents app code overrides/spoofing)
+                    Object.defineProperty(window, '__ppRun_' + TOKEN, {
+                        value: Object.freeze({ run: runExtendedVerification }),
+                        writable: false,
+                        configurable: false,
+                        enumerable: false
+                    });
+                })('$bridgeToken');
                 </script>
             """.trimIndent()
             workingHtml = if (workingHtml.contains("<head>", ignoreCase = true)) {
@@ -713,7 +1057,6 @@ class ProjectWorkspaceManager(
                             isInternalBridge = true
                         )
                     )
-                    // Bridge was injected synthetically without external newlines; htmlOrigLine stays exact
                 }
                 cssRef.isNotEmpty() -> {
                     val cssFile = safeResolve(project, cssRef)
@@ -764,7 +1107,11 @@ class ProjectWorkspaceManager(
         }
         appendHtmlChunk(workingHtml.substring(cursor))
 
-        PreviewBundleResult(html = combined.toString(), lineMappings = mappings)
+        PreviewBundleResult(
+            html = combined.toString(),
+            lineMappings = mappings,
+            verificationToken = verificationToken
+        )
     }
 
     private fun writeAtomicText(target: File, text: String) {

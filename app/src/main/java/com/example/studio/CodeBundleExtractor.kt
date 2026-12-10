@@ -4,7 +4,8 @@ data class ExtractedCodeBundle(
     val files: Map<String, String>,
     val isWebProject: Boolean,
     val isNativeAnbernicProject: Boolean = false,
-    val rejectedBlocks: List<String> = emptyList()
+    val rejectedBlocks: List<String> = emptyList(),
+    val recoveredFromUnclosedFence: Boolean = false
 )
 
 /**
@@ -24,10 +25,11 @@ object CodeBundleExtractor {
             Triple(match.range, match.groupValues[1].trim(), match.groupValues[2].trim())
         }.toMutableList()
 
-        // Recover an unclosed trailing code fence if streaming was cut off before closing ```
+        // Recover an unclosed trailing code fence ONLY as a candidate flagged with recoveredFromUnclosedFence = true
         val lastMatchEnd = rawMatches.lastOrNull()?.first?.last?.plus(1) ?: 0
         val tail = markdown.substring(lastMatchEnd)
         val openFenceInTail = Regex("```([^\\n`]*)\\n([\\s\\S]{40,})$").find(tail)
+        var usedUnclosedFence = false
         if (openFenceInTail != null) {
             val absStart = lastMatchEnd + openFenceInTail.range.first
             val absEnd = lastMatchEnd + openFenceInTail.range.last
@@ -38,6 +40,7 @@ object CodeBundleExtractor {
                     openFenceInTail.groupValues[2].trim()
                 )
             )
+            usedUnclosedFence = true
         }
 
         if (rawMatches.isEmpty()) return null
@@ -111,7 +114,8 @@ object CodeBundleExtractor {
             files = files,
             isWebProject = isWeb,
             isNativeAnbernicProject = isNativeAnbernic,
-            rejectedBlocks = rejected
+            rejectedBlocks = rejected,
+            recoveredFromUnclosedFence = usedUnclosedFence
         )
     }
 

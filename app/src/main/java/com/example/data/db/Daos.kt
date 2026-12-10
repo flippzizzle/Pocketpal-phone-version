@@ -69,6 +69,9 @@ interface ChatDao {
     @Query("SELECT * FROM conversations ORDER BY isPinned DESC, updatedAt DESC")
     fun observeConversations(): Flow<List<ConversationEntity>>
 
+    @Query("SELECT * FROM conversations ORDER BY id ASC")
+    suspend fun getAllConversationsOnce(): List<ConversationEntity>
+
     @Query("SELECT * FROM conversations ORDER BY updatedAt DESC LIMIT 1")
     suspend fun getLatestConversation(): ConversationEntity?
 
@@ -89,6 +92,9 @@ interface ChatDao {
 
     @Query("SELECT * FROM chat_messages WHERE conversationId = :conversationId ORDER BY timestamp ASC, id ASC")
     suspend fun getMessagesOnce(conversationId: Long): List<ChatMessageEntity>
+
+    @Query("SELECT * FROM chat_messages ORDER BY conversationId ASC, timestamp ASC, id ASC")
+    suspend fun getAllMessagesOnce(): List<ChatMessageEntity>
 
     @Query("SELECT * FROM chat_messages WHERE content LIKE '%' || :query || '%' ORDER BY timestamp DESC LIMIT 50")
     suspend fun searchMessages(query: String): List<ChatMessageEntity>
@@ -123,6 +129,9 @@ interface TrainingDao {
     @Query("SELECT * FROM quiz_attempts ORDER BY timestamp DESC")
     fun observeQuizAttempts(): Flow<List<QuizAttemptEntity>>
 
+    @Query("SELECT * FROM quiz_attempts ORDER BY timestamp ASC")
+    suspend fun getAllQuizAttemptsOnce(): List<QuizAttemptEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertQuizAttempt(attempt: QuizAttemptEntity): Long
 }
@@ -143,6 +152,9 @@ interface ProjectDao {
 
     @Update
     suspend fun update(project: CodingProjectEntity)
+
+    @Query("UPDATE coding_projects SET repairTaskStateJson = :stateJson, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun updateRepairTaskState(id: Long, stateJson: String, updatedAt: Long = System.currentTimeMillis())
 
     @Query("DELETE FROM coding_projects WHERE id = :id")
     suspend fun deleteById(id: Long)

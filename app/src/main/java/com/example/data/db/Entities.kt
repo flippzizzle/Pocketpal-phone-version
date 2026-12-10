@@ -145,6 +145,7 @@ data class CodingProjectEntity(
     val templateType: String, // "ARCADE", "PLATFORMER", "PUZZLE", "BLANK"
     val rootDirName: String,
     val entryFile: String = "index.html",
+    val repairTaskStateJson: String = "",
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
 )

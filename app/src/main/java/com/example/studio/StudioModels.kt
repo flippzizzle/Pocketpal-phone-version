@@ -32,7 +32,8 @@ data class SourceLineMapping(
 
 data class PreviewBundleResult(
     val html: String,
-    val lineMappings: List<SourceLineMapping>
+    val lineMappings: List<SourceLineMapping>,
+    val verificationToken: String = ""
 )
 
 enum class ValidationSeverity { ERROR, WARNING }
@@ -81,9 +82,35 @@ data class PreviewVerificationResult(
     val context2dOk: Boolean = true,
     val canvasPainted: Boolean = true,
     val frameTickOk: Boolean = false,
+    val bridgeTokenValid: Boolean = true,
+    val rafFrameCount: Int = 0,
+    val interactionCount: Int = 0,
+    val controlsTestedCount: Int = 0,
+    val canvasPixelDelta: Boolean = false,
+    val domStateDelta: Boolean = false,
+    val durationMs: Long = 0L,
     val runtimeErrors: List<DeduplicatedLogEntry> = emptyList(),
     val functionalCheckNotes: List<String> = emptyList(),
     val passed: Boolean = false
+)
+
+enum class RepairPipelinePhase {
+    INSPECT, PLAN, PATCH, VALIDATE, EXECUTE, TEST, COMPARE, RECOVER, RETRY, COMPLETED, FAILED
+}
+
+data class PersistentRepairTaskState(
+    val taskId: String = "",
+    val taskPrompt: String = "",
+    val phase: RepairPipelinePhase = RepairPipelinePhase.INSPECT,
+    val readIterationsUsed: Int = 0,
+    val maxReadIterations: Int = 6,
+    val repairAttemptsUsed: Int = 0,
+    val maxRepairAttempts: Int = 4,
+    val checkpointId: String = "",
+    val targetErrorSignatures: List<String> = emptyList(),
+    val resolvedSignatures: List<String> = emptyList(),
+    val attemptedPatchHashes: List<String> = emptyList(),
+    val updatedAt: Long = System.currentTimeMillis()
 )
 
 enum class RepairOutcomeStatus(val label: String) {

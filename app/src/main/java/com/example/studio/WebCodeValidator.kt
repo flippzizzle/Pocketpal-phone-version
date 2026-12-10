@@ -1,13 +1,40 @@
 package com.example.studio
 
+import com.steadystate.css.parser.CSSOMParser
+import com.steadystate.css.parser.SACParserCSS3
+import java.io.StringReader
+import org.jsoup.Jsoup
+import org.jsoup.parser.ParseError
+import org.jsoup.parser.Parser as JsoupParser
+import org.mozilla.javascript.CompilerEnvirons
+import org.mozilla.javascript.Context as RhinoContext
+import org.mozilla.javascript.ErrorReporter
+import org.mozilla.javascript.EvaluatorException
+import org.mozilla.javascript.Parser as RhinoParser
+import org.w3c.css.sac.CSSParseException
+import org.w3c.css.sac.ErrorHandler
+import org.w3c.css.sac.InputSource
+
 /**
- * Validates project filenames, filename-to-content type matching, HTML/CSS/JS syntax,
- * and cross-file references before accepting AI-generated or patched code.
+ * Validates project filenames, filename-to-content type matching, real parser-backed
+ * HTML (Jsoup), CSS (CSSParser/SAC3), JavaScript (Mozilla Rhino AST parse-only),
+ * Python/Shell/JSON checks, cross-file DOM references, and independent completeness.
+ *
+ * Security / Play Policy note: Rhino is invoked strictly in parse-only AST mode
+ * (never compiles or evaluates scripts).
  */
 object WebCodeValidator {
 
     private val allowedFileNameRegex = Regex("^[a-zA-Z0-9._-]+$")
     private val supportedExtensions = setOf("html", "htm", "css", "js", "json", "svg", "py", "sh", "c", "h", "cpp", "lua", "txt", "md")
+
+    private val stubPlaceholderRegexes = listOf(
+        Regex("""(?im)//\s*\.\.\.\s*(?:rest|remaining|more|existing|unchanged|todo|code)"""),
+        Regex("""(?im)/\*\s*\.\.\.\s*(?:rest|remaining|more|existing|unchanged|code)"""),
+        Regex("""(?im)#\s*\.\.\.\s*(?:rest|remaining|more|existing|unchanged|code)"""),
+        Regex("""(?im)//\s*TODO:\s*implement\b"""),
+        Regex("""(?m)^\s*\.\.\.\s*;?\s*$""")
+    )
 
     fun isValidSafeFileName(fileName: String): Boolean {
         val clean = fileName.trim()
@@ -110,6 +137,53 @@ object WebCodeValidator {
         }
     }
 
+    /**
+     * Independent completeness check verifying code files do not contain truncation ellipses,
+     * unimplemented stub placeholders, or empty files.
+     */
+    fun validateCompleteness(files: Map<String, String>): List<ValidationIssue> {
+        val issues = mutableListOf<ValidationIssue>()
+        files.forEach { (name, content) ->
+            val trimmed = content.trim()
+            if (trimmed.isEmpty()) {
+                issues.add(ValidationIssue(name, 1, ValidationSeverity.ERROR, "INCOMPLETE_EMPTY", "File '$name' is empty."))
+                return@forEach
+            }
+            val ext = name.substringAfterLast('.', "").lowercase()
+            if (ext in setOf("html", "htm", "css", "js", "py", "sh")) {
+                for (regex in stubPlaceholderRegexes) {
+                    val match = regex.find(content)
+                    if (match != null) {
+                        issues.add(
+                            ValidationIssue(
+                                fileName = name,
+                                line = lineNumberAt(content, match.range.first),
+                                severity = ValidationSeverity.ERROR,
+                                code = "INCOMPLETE_STUB_PLACEHOLDER",
+                                message = "Incomplete placeholder '${match.value.trim().take(48)}' rejected."
+                            )
+                        )
+                    }
+                }
+            }
+            if ((ext == "html" || ext == "htm") &&
+                trimmed.contains("<html", ignoreCase = true) &&
+                !trimmed.contains("</html>", ignoreCase = true)
+            ) {
+                issues.add(
+                    ValidationIssue(name, lineNumberAt(content, content.length), ValidationSeverity.ERROR, "INCOMPLETE_HTML_EOF", "HTML document is missing closing </html>.")
+                )
+            }
+        }
+        return issues
+    }
+
+    fun isCompleteAndValid(files: Map<String, String>): Boolean {
+        return files.isNotEmpty() &&
+            validateProjectFiles(files).isValid &&
+            validateCompleteness(files).isEmpty()
+    }
+
     fun validateProjectFiles(files: Map<String, String>): ValidationReport {
         val issues = mutableListOf<ValidationIssue>()
         val htmlIds = mutableSetOf<String>()
@@ -124,6 +198,13 @@ object WebCodeValidator {
             when (name.substringAfterLast('.', "").lowercase()) {
                 "html", "htm" -> {
                     issues.addAll(validateHtml(name, content, files.keys))
+                    runCatching {
+                        val doc = Jsoup.parse(content)
+                        doc.select("[id]").forEach { el ->
+                            val id = el.id().trim()
+                            if (id.isNotEmpty()) htmlIds.add(id)
+                        }
+                    }
                     Regex("""\bid\s*=\s*["']([^"']+)["']""").findAll(content).forEach {
                         htmlIds.add(it.groupValues[1])
                     }
@@ -200,7 +281,6 @@ object WebCodeValidator {
                         )
                     )
                 } else if (isReferenced) {
-                    // Classic <script src="file.js"> without type="module" fails on ESM import/export
                     val loadedAsModule = Regex("""<script[^>]*type\s*=\s*["']module["'][^>]*src\s*=\s*["'][^"']*${Regex.escape(jsFile)}""", RegexOption.IGNORE_CASE)
                         .containsMatchIn(indexHtml) ||
                         Regex("""<script[^>]*src\s*=\s*["'][^"']*${Regex.escape(jsFile)}[^"']*["'][^>]*type\s*=\s*["']module["']""", RegexOption.IGNORE_CASE)
@@ -223,7 +303,7 @@ object WebCodeValidator {
                 }
             }
 
-            // Also catch inline <script> without type="module" using ES module import/export syntax
+            // Catch inline <script> without type="module" using ES module import/export syntax
             Regex("""<script(?![^>]*\bsrc=)(?![^>]*type\s*=\s*["']module["'])[^>]*>([\s\S]*?)</script>""", RegexOption.IGNORE_CASE)
                 .findAll(indexHtml)
                 .forEach { m ->
@@ -258,7 +338,7 @@ object WebCodeValidator {
             issues.add(ValidationIssue(fileName, 1, ValidationSeverity.WARNING, "HTML_MINIMAL", "HTML lacks <html>/<body>/<canvas>/<main> tags."))
         }
 
-        // Verify <script> and <style> blocks are cleanly paired
+        // Verify <script> and <style> blocks are cleanly paired first
         val scriptOpens = Regex("<script\\b[^>]*>", RegexOption.IGNORE_CASE).findAll(html).count()
         val scriptCloses = Regex("</script>", RegexOption.IGNORE_CASE).findAll(html).count()
         if (scriptOpens != scriptCloses) {
@@ -280,20 +360,78 @@ object WebCodeValidator {
             }
         }
 
-        // Block external CDN script/stylesheet dependencies (apps must run offline on device & Anbernic)
-        Regex("""<(?:script|link)\b[^>]*(?:src|href)\s*=\s*["'](https?://[^"']+)["']""", RegexOption.IGNORE_CASE).findAll(html).forEach { m ->
-            issues.add(
-                ValidationIssue(
-                    fileName, lineNumberAt(html, m.range.first), ValidationSeverity.ERROR,
-                    "EXTERNAL_CDN_BLOCKED", "External network dependency '${m.groupValues[1].take(60)}' breaks offline execution; use self-contained code."
+        // Real HTML5 parser via Jsoup (tracks malformed markup, stray end tags, unclosed attributes/EOF)
+        val parser = JsoupParser.htmlParser().setTrackErrors(50)
+        val doc = parser.parseInput(html, "https://pocketpal.local/")
+        parser.errors.forEach { err ->
+            if (!isBenignHtml5Quirk(err)) {
+                issues.add(
+                    ValidationIssue(
+                        fileName = fileName,
+                        line = lineNumberAtCursor(html, err.cursorPos),
+                        severity = ValidationSeverity.ERROR,
+                        code = "HTML_PARSE_ERROR",
+                        message = err.errorMessage
+                    )
                 )
-            )
+            }
         }
 
-        // Validate referenced local assets exist
+        // Block external CDN script/stylesheet dependencies using Jsoup DOM + regex
+        doc.select("script[src], link[href]").forEach { el ->
+            val ref = if (el.hasAttr("src")) el.attr("src").trim() else el.attr("href").trim()
+            if (ref.startsWith("http://", ignoreCase = true) || ref.startsWith("https://", ignoreCase = true)) {
+                issues.add(
+                    ValidationIssue(
+                        fileName, null, ValidationSeverity.ERROR,
+                        "EXTERNAL_CDN_BLOCKED", "External network dependency '${ref.take(60)}' breaks offline execution; use self-contained code."
+                    )
+                )
+            } else {
+                val cleanRef = ref.removePrefix("./").substringBefore('?').substringBefore('#')
+                if (el.tagName().equals("link", ignoreCase = true) &&
+                    el.attr("rel").equals("stylesheet", ignoreCase = true) &&
+                    cleanRef.endsWith(".css", ignoreCase = true) &&
+                    cleanRef !in existingFiles
+                ) {
+                    issues.add(
+                        ValidationIssue(
+                            fileName, null, ValidationSeverity.ERROR,
+                            "MISSING_CSS_REF", "Referenced stylesheet '$cleanRef' was not found in project."
+                        )
+                    )
+                }
+                if (el.tagName().equals("script", ignoreCase = true) &&
+                    cleanRef.endsWith(".js", ignoreCase = true) &&
+                    cleanRef !in existingFiles
+                ) {
+                    issues.add(
+                        ValidationIssue(
+                            fileName, null, ValidationSeverity.ERROR,
+                            "MISSING_JS_REF", "Referenced script '$cleanRef' was not found in project."
+                        )
+                    )
+                }
+            }
+        }
+
+        // Also keep exact line-mapped regex check for CDN / missing local refs (gives line numbers!)
+        Regex("""<(?:script|link)\b[^>]*(?:src|href)\s*=\s*["'](https?://[^"']+)["']""", RegexOption.IGNORE_CASE).findAll(html).forEach { m ->
+            val url = m.groupValues[1].take(60)
+            if (issues.none { it.code == "EXTERNAL_CDN_BLOCKED" && it.line != null && it.message.contains(url) }) {
+                issues.removeAll { it.code == "EXTERNAL_CDN_BLOCKED" && it.line == null && it.message.contains(url) }
+                issues.add(
+                    ValidationIssue(
+                        fileName, lineNumberAt(html, m.range.first), ValidationSeverity.ERROR,
+                        "EXTERNAL_CDN_BLOCKED", "External network dependency '$url' breaks offline execution; use self-contained code."
+                    )
+                )
+            }
+        }
         Regex("""<link\s+[^>]*href=["']([^"'?#]+\.css)(?:[?#][^"']*)?["'][^>]*>""", RegexOption.IGNORE_CASE).findAll(html).forEach { m ->
             val ref = m.groupValues[1].removePrefix("./")
             if (!ref.startsWith("http") && ref !in existingFiles) {
+                issues.removeAll { it.code == "MISSING_CSS_REF" && it.line == null && it.message.contains(ref) }
                 issues.add(
                     ValidationIssue(
                         fileName, lineNumberAt(html, m.range.first), ValidationSeverity.ERROR,
@@ -305,6 +443,7 @@ object WebCodeValidator {
         Regex("""<script\s+[^>]*src=["']([^"'?#]+\.js)(?:[?#][^"']*)?["'][^>]*>""", RegexOption.IGNORE_CASE).findAll(html).forEach { m ->
             val ref = m.groupValues[1].removePrefix("./")
             if (!ref.startsWith("http") && ref !in existingFiles) {
+                issues.removeAll { it.code == "MISSING_JS_REF" && it.line == null && it.message.contains(ref) }
                 issues.add(
                     ValidationIssue(
                         fileName, lineNumberAt(html, m.range.first), ValidationSeverity.ERROR,
@@ -336,7 +475,15 @@ object WebCodeValidator {
                 }
             }
         }
-        return issues
+        return issues.distinctBy { Triple(it.fileName, it.line, it.code + ":" + it.message) }
+    }
+
+    private fun isBenignHtml5Quirk(err: ParseError): Boolean {
+        val msg = err.errorMessage
+        // Omitted DOCTYPE in minimal unit snippets (<html>...</html>) or unclosed void /> tags are HTML5 parser warnings, not broken code
+        return msg.contains("when in state [Initial]") ||
+            msg.contains("Self closing flag not acknowledged") ||
+            msg.contains("Duplicate attribute", ignoreCase = true)
     }
 
     fun validateCss(fileName: String, css: String): List<ValidationIssue> {
@@ -406,12 +553,55 @@ object WebCodeValidator {
         if (depth != 0) {
             issues.add(ValidationIssue(fileName, line, ValidationSeverity.ERROR, "CSS_UNCLOSED_BRACE", "Missing $depth closing '}' in CSS."))
         }
+
+        // Real CSS3 parser pass via CSSOMParser + SACParserCSS3 (only when balanced delimiters exist, or to pinpoint declaration errors)
+        if (issues.isEmpty()) {
+            val parser = CSSOMParser(SACParserCSS3())
+            parser.setErrorHandler(object : ErrorHandler {
+                override fun warning(exception: CSSParseException) = Unit
+
+                override fun error(exception: CSSParseException) {
+                    recordCssParseException(exception)
+                }
+
+                override fun fatalError(exception: CSSParseException) {
+                    recordCssParseException(exception)
+                }
+
+                private fun recordCssParseException(ex: CSSParseException) {
+                    val msg = ex.message.orEmpty()
+                    // CSSParser 0.9.30 predates CSS Custom Properties (--var) and CSS4 selectors/functions;
+                    // filter known benign CSS3-vs-CSS4 tokens on lines using custom vars/functions while flagging real broken syntax.
+                    val lineNum = ex.lineNumber.takeIf { it > 0 }
+                    val lineText = lineNum?.let { css.lines().getOrNull(it - 1) }.orEmpty()
+                    val benignCustomProp = msg.contains("Encountered \"--\"") ||
+                        (lineText.contains("--") && msg.contains("Encountered \"-\""))
+                    if (!benignCustomProp) {
+                        issues.add(
+                            ValidationIssue(
+                                fileName = fileName,
+                                line = lineNum,
+                                severity = ValidationSeverity.ERROR,
+                                code = "CSS_PARSE_ERROR",
+                                message = msg.ifBlank { "Invalid CSS syntax." }
+                            )
+                        )
+                    }
+                }
+            })
+            runCatching {
+                parser.parseStyleSheet(InputSource(StringReader(css)), null, null)
+            }.onFailure { err ->
+                issues.add(ValidationIssue(fileName, null, ValidationSeverity.ERROR, "CSS_PARSE_ERROR", err.message ?: "CSS parser failed."))
+            }
+        }
+
         return issues
     }
 
     /**
-     * Lexical syntax checker for JavaScript covering comments, quotes, template literals (${...}),
-     * regex literals, balanced delimiters, and common malformed statements.
+     * Combines non-cascading lexical checks (so a single stray ')' doesn't cascade into bogus EOF errors)
+     * with Mozilla Rhino AST parsing (`VERSION_ES6`, strictly parse-only with zero execution).
      */
     fun validateJavaScript(fileName: String, js: String): List<ValidationIssue> {
         val issues = mutableListOf<ValidationIssue>()
@@ -473,7 +663,7 @@ object WebCodeValidator {
         }
 
         fun scanRegex(startLine: Int): Boolean {
-            i++ // skip opening /
+            i++
             var inCharClass = false
             while (i < js.length) {
                 val c = js[i]
@@ -542,7 +732,6 @@ object WebCodeValidator {
                 continue
             }
 
-            // Comments
             if (c == '/' && next == '/') {
                 skipLineComment()
                 continue
@@ -552,7 +741,6 @@ object WebCodeValidator {
                 continue
             }
 
-            // Strings / Template / Regex
             if (c == '\'' || c == '"') {
                 scanQuotedString(c, line)
                 prevNonSpace = c
@@ -572,7 +760,6 @@ object WebCodeValidator {
                 continue
             }
 
-            // Brackets
             when (c) {
                 '(', '[', '{' -> {
                     stack.addLast(Frame(c, line))
@@ -594,8 +781,6 @@ object WebCodeValidator {
                             inTemplateText = true
                         }
                     } else {
-                        // Look at most 2 frames down in case an inner delimiter was left unclosed;
-                        // otherwise treat this as a stray unexpected closer so it doesn't corrupt the brace stack!
                         val matchIdx = stack.indexOfLast { it.ch == expected }
                         if (matchIdx >= 0 && (stack.size - 1 - matchIdx) <= 2) {
                             while (stack.size - 1 > matchIdx) {
@@ -653,7 +838,6 @@ object WebCodeValidator {
             )
         }
 
-        // Common syntax checks
         val emptyAssignRegex = Regex("""\b(?:const|let|var)\s+[a-zA-Z_$][a-zA-Z0-9_$]*\s*=\s*;""")
         emptyAssignRegex.findAll(js).forEach { m ->
             issues.add(
@@ -664,7 +848,82 @@ object WebCodeValidator {
             )
         }
 
+        // Only run full Rhino AST parser when lexical delimiter checks didn't already pinpoint an exact bracket mismatch,
+        // avoiding redundant cascading errors while catching ALL real JS syntax flaws (bad expressions, bad statements, etc.).
+        if (issues.isEmpty()) {
+            val esmModulePattern = Regex("""(?m)^\s*(?:import\s+|export\s+)""")
+            val hasModuleSyntax = esmModulePattern.containsMatchIn(js)
+            // Keep Rhino in strict parse-only mode on normalized ES6 (optional chaining ?. and nullish coalescing ?? converted cleanly for ES6 AST check)
+            val normalizedForEs6 = js
+                .replace(Regex("""\?\.\["""), "[")
+                .replace("?.", ".")
+                .replace("??", "||")
+            val parserSource = if (hasModuleSyntax) {
+                // Classic ESM import/export is checked at HTML level; replace leading keywords so Rhino checks the rest of the AST
+                normalizedForEs6
+                    .replace(Regex("""(?m)^(\s*)export\s+default\s+"""), "$1void ")
+                    .replace(Regex("""(?m)^(\s*)export\s+(?=(?:const|let|var|function|class)\b)"""), "$1")
+                    .replace(Regex("""(?m)^(\s*)import\s+[^\n;]+;?"""), "$1;")
+            } else {
+                normalizedForEs6
+            }
+            val rhinoIssues = parseJavaScriptWithRhinoAst(fileName, parserSource)
+            issues.addAll(rhinoIssues)
+        }
+
         return issues
+    }
+
+    private fun parseJavaScriptWithRhinoAst(fileName: String, js: String): List<ValidationIssue> {
+        val astIssues = mutableListOf<ValidationIssue>()
+        val env = CompilerEnvirons().apply {
+            languageVersion = RhinoContext.VERSION_ES6
+            isRecoverFromErrors = false
+            isGenerateDebugInfo = false
+            isGeneratingSource = false
+            isStrictMode = false
+        }
+        val reporter = object : ErrorReporter {
+            override fun warning(message: String?, sourceName: String?, line: Int, lineSource: String?, lineOffset: Int) = Unit
+
+            override fun error(message: String?, sourceName: String?, line: Int, lineSource: String?, lineOffset: Int) {
+                if (astIssues.size < 8) {
+                    astIssues.add(
+                        ValidationIssue(
+                            fileName = fileName,
+                            line = line.takeIf { it > 0 },
+                            severity = ValidationSeverity.ERROR,
+                            code = "JS_SYNTAX_ERROR",
+                            message = (message ?: "JavaScript syntax error.").trim()
+                        )
+                    )
+                }
+            }
+
+            override fun runtimeError(message: String?, sourceName: String?, line: Int, lineSource: String?, lineOffset: Int): EvaluatorException {
+                return EvaluatorException(message ?: "Syntax error", sourceName ?: fileName, line, lineSource ?: "", lineOffset)
+            }
+        }
+        env.errorReporter = reporter
+
+        runCatching {
+            val parser = RhinoParser(env, reporter)
+            parser.parse(js, fileName, 1)
+        }.onFailure { err ->
+            if (astIssues.isEmpty()) {
+                val lineNum = (err as? EvaluatorException)?.lineNumber()?.takeIf { it > 0 }
+                astIssues.add(
+                    ValidationIssue(
+                        fileName = fileName,
+                        line = lineNum,
+                        severity = ValidationSeverity.ERROR,
+                        code = "JS_SYNTAX_ERROR",
+                        message = err.message ?: "JavaScript AST parse error."
+                    )
+                )
+            }
+        }
+        return astIssues
     }
 
     private fun validatePython(fileName: String, py: String): List<ValidationIssue> {
@@ -672,21 +931,76 @@ object WebCodeValidator {
         var parens = 0
         var brackets = 0
         var braces = 0
-        py.forEachIndexed { idx, c ->
-            when (c) {
-                '(' -> parens++
-                ')' -> parens--
-                '[' -> brackets++
-                ']' -> brackets--
-                '{' -> braces++
-                '}' -> braces--
+        var inTripleQuote: String? = null
+        val lines = py.lines()
+        lines.forEachIndexed { idx, lineText ->
+            val trimmed = lineText.trim()
+            if (inTripleQuote != null) {
+                if (trimmed.contains(inTripleQuote!!)) inTripleQuote = null
+                return@forEachIndexed
             }
-            if (parens < 0 || brackets < 0 || braces < 0) {
-                issues.add(ValidationIssue(fileName, lineNumberAt(py, idx), ValidationSeverity.ERROR, "PY_EXTRA_BRACKET", "Unexpected closing bracket '$c'."))
-                parens = parens.coerceAtLeast(0)
-                brackets = brackets.coerceAtLeast(0)
-                braces = braces.coerceAtLeast(0)
+            if (trimmed.startsWith("\"\"\"") && trimmed.indexOf("\"\"\"", 3) < 0) {
+                inTripleQuote = "\"\"\""
+                return@forEachIndexed
             }
+            if (trimmed.startsWith("'''") && trimmed.indexOf("'''", 3) < 0) {
+                inTripleQuote = "'''"
+                return@forEachIndexed
+            }
+            val codeOnly = lineText.substringBefore('#')
+            var inSingle = false
+            var inDouble = false
+            var escaped = false
+            for (c in codeOnly) {
+                if (escaped) {
+                    escaped = false
+                    continue
+                }
+                if (c == '\\') {
+                    escaped = true
+                    continue
+                }
+                if (c == '\'' && !inDouble) {
+                    inSingle = !inSingle
+                    continue
+                }
+                if (c == '"' && !inSingle) {
+                    inDouble = !inDouble
+                    continue
+                }
+                if (inSingle || inDouble) continue
+                when (c) {
+                    '(' -> parens++
+                    ')' -> parens--
+                    '[' -> brackets++
+                    ']' -> brackets--
+                    '{' -> braces++
+                    '}' -> braces--
+                }
+                if (parens < 0 || brackets < 0 || braces < 0) {
+                    issues.add(ValidationIssue(fileName, idx + 1, ValidationSeverity.ERROR, "PY_EXTRA_BRACKET", "Unexpected closing bracket '$c'."))
+                    parens = parens.coerceAtLeast(0)
+                    brackets = brackets.coerceAtLeast(0)
+                    braces = braces.coerceAtLeast(0)
+                }
+            }
+            if (parens == 0 && brackets == 0 && braces == 0) {
+                val stripped = codeOnly.trim()
+                if (Regex("""^(?:def|class|if|elif|else|for|while|try|except|finally|with)\b.*$""").matches(stripped) &&
+                    !stripped.endsWith(":") &&
+                    !stripped.endsWith("\\")
+                ) {
+                    issues.add(
+                        ValidationIssue(
+                            fileName, idx + 1, ValidationSeverity.ERROR, "PY_MISSING_COLON",
+                            "Python compound statement is missing trailing ':'."
+                        )
+                    )
+                }
+            }
+        }
+        if (inTripleQuote != null) {
+            issues.add(ValidationIssue(fileName, null, ValidationSeverity.ERROR, "PY_UNCLOSED_STRING", "Unclosed triple-quoted Python string."))
         }
         if (parens != 0 || brackets != 0 || braces != 0) {
             issues.add(ValidationIssue(fileName, null, ValidationSeverity.ERROR, "PY_UNCLOSED_BRACKET", "Unbalanced brackets/parens in Python script."))
@@ -710,6 +1024,14 @@ object WebCodeValidator {
         }.getOrElse { err ->
             listOf(ValidationIssue(fileName, null, ValidationSeverity.ERROR, "INVALID_JSON", err.message ?: "Invalid JSON syntax."))
         }
+    }
+
+    private fun lineNumberAtCursor(text: String, cursorPos: String): Int {
+        // Jsoup ParseError cursorPos is either "line,col:pos" or "pos"
+        val linePart = cursorPos.substringBefore(',').toIntOrNull()
+        if (linePart != null && cursorPos.contains(',')) return linePart.coerceAtLeast(1)
+        val offset = cursorPos.toIntOrNull() ?: return 1
+        return lineNumberAt(text, offset)
     }
 
     private fun lineNumberAt(text: String, offset: Int): Int {

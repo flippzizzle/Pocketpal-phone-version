@@ -41,9 +41,15 @@ googleServices = "4.5.0"
 credentials = "1.5.0"
 googleid = "1.1.1"
 litertlm = "0.19.1"
+rhino = "1.7.15"
+jsoup = "1.18.3"
+cssparser = "0.9.30"
 
 
 [libraries]
+rhino = { group = "org.mozilla", name = "rhino", version.ref = "rhino" }
+jsoup = { group = "org.jsoup", name = "jsoup", version.ref = "jsoup" }
+cssparser = { group = "net.sourceforge.cssparser", name = "cssparser", version.ref = "cssparser" }
 litertlm-android = { group = "com.google.ai.edge.litertlm", name = "litertlm-android", version.ref = "litertlm" }
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }

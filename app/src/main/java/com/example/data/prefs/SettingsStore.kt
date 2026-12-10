@@ -196,6 +196,50 @@ class SettingsStore(private val context: Context) {
         context.dataStore.edit { it[Keys.INCLUDE_SENSITIVE_LOGS] = enabled }
     }
 
+    suspend fun restorePortableSettings(
+        companionName: String?,
+        personalityName: String?,
+        backendName: String?,
+        temperature: Float?,
+        topK: Int?,
+        topP: Float?,
+        maxContextChars: Int?,
+        learningModeName: String?,
+        safeSearchEnabled: Boolean?,
+        themeModeName: String?,
+        includeSensitiveLogs: Boolean?,
+        codingPresetEnabled: Boolean?,
+        codingTemperature: Float?,
+        codingTopK: Int?,
+        codingTopP: Float?
+    ) {
+        context.dataStore.edit { prefs ->
+            companionName?.trim()?.takeIf { it.isNotEmpty() }?.let { prefs[Keys.COMPANION_NAME] = it }
+            personalityName?.let { raw ->
+                runCatching { CompanionPersonality.valueOf(raw) }.getOrNull()?.let { prefs[Keys.PERSONALITY] = it.name }
+            }
+            backendName?.let { raw ->
+                runCatching { InferenceBackendPref.valueOf(raw) }.getOrNull()?.let { prefs[Keys.BACKEND_PREF] = it.name }
+            }
+            temperature?.let { prefs[Keys.TEMPERATURE] = it.coerceIn(0.05f, 1.5f) }
+            topK?.let { prefs[Keys.TOP_K] = it.coerceIn(1, 100) }
+            topP?.let { prefs[Keys.TOP_P] = it.coerceIn(0.1f, 1.0f) }
+            maxContextChars?.let { prefs[Keys.MAX_CONTEXT_CHARS] = it.coerceIn(1500, 16000) }
+            learningModeName?.let { raw ->
+                runCatching { LearningMode.valueOf(raw) }.getOrNull()?.let { prefs[Keys.LEARNING_MODE] = it.name }
+            }
+            safeSearchEnabled?.let { prefs[Keys.SAFE_SEARCH] = it }
+            themeModeName?.let { raw ->
+                runCatching { ThemeMode.valueOf(raw) }.getOrNull()?.let { prefs[Keys.THEME_MODE] = it.name }
+            }
+            includeSensitiveLogs?.let { prefs[Keys.INCLUDE_SENSITIVE_LOGS] = it }
+            codingPresetEnabled?.let { prefs[Keys.CODING_PRESET_ENABLED] = it }
+            codingTemperature?.let { prefs[Keys.CODING_TEMPERATURE] = it.coerceIn(0.02f, 0.6f) }
+            codingTopK?.let { prefs[Keys.CODING_TOP_K] = it.coerceIn(1, 60) }
+            codingTopP?.let { prefs[Keys.CODING_TOP_P] = it.coerceIn(0.1f, 1.0f) }
+        }
+    }
+
     private inline fun <reified T : Enum<T>> enumValueOrDefault(raw: String?, fallback: T): T {
         if (raw == null) return fallback
         return runCatching { enumValueOf<T>(raw) }.getOrDefault(fallback)

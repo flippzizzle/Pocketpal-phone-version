@@ -247,13 +247,14 @@ document.querySelectorAll('[data-key]').forEach((btn) => {
 function pollGamepad() {
   const pads = navigator.getGamepads ? navigator.getGamepads() : [];
   const gp = pads && pads[0];
-  if (!gp) return;
-  keys.ArrowUp = gp.axes[1] < -0.5 || !!gp.buttons[12]?.pressed;
-  keys.ArrowDown = gp.axes[1] > 0.5 || !!gp.buttons[13]?.pressed;
-  keys.ArrowLeft = gp.axes[0] < -0.5 || !!gp.buttons[14]?.pressed;
-  keys.ArrowRight = gp.axes[0] > 0.5 || !!gp.buttons[15]?.pressed;
-  if (gp.buttons[0]?.pressed) attackAdjacent();
-  if (gp.buttons[9]?.pressed && gameOver) restartGame();
+  if (!gp || !gp.buttons) return;
+  const axes = gp.axes || [0, 0];
+  keys.ArrowUp = axes[1] < -0.5 || !!(gp.buttons[12] && gp.buttons[12].pressed);
+  keys.ArrowDown = axes[1] > 0.5 || !!(gp.buttons[13] && gp.buttons[13].pressed);
+  keys.ArrowLeft = axes[0] < -0.5 || !!(gp.buttons[14] && gp.buttons[14].pressed);
+  keys.ArrowRight = axes[0] > 0.5 || !!(gp.buttons[15] && gp.buttons[15].pressed);
+  if (gp.buttons[0] && gp.buttons[0].pressed) attackAdjacent();
+  if (gp.buttons[9] && gp.buttons[9].pressed && gameOver) restartGame();
 }
 
 function attackAdjacent() {
