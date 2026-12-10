@@ -79,6 +79,7 @@ data class PreviewVerificationResult(
     val canvasCount: Int = 0,
     val nonZeroCanvasCount: Int = 0,
     val context2dOk: Boolean = true,
+    val canvasPainted: Boolean = true,
     val frameTickOk: Boolean = false,
     val runtimeErrors: List<DeduplicatedLogEntry> = emptyList(),
     val functionalCheckNotes: List<String> = emptyList(),

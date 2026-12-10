@@ -104,8 +104,8 @@ class RepetitionGuard(
  * LiteRT-LM `Input token ids are too long (>= 4096)` failures on Gemma 4 E4B.
  */
 object TokenBudget {
-    const val SAFE_MAX_INPUT_TOKENS = 2_650
-    const val STUDIO_CONTEXT_TOKEN_BUDGET = 1_650
+    const val SAFE_MAX_INPUT_TOKENS = 2_300
+    const val STUDIO_CONTEXT_TOKEN_BUDGET = 1_450
 
     fun estimateTokens(text: String): Int {
         if (text.isEmpty()) return 0
@@ -114,27 +114,43 @@ object TokenBudget {
         while (i < text.length) {
             val c = text[i]
             when {
-                c.isLetterOrDigit() || c == '_' -> {
+                c.isDigit() -> {
                     val start = i
-                    while (i < text.length && (text[i].isLetterOrDigit() || text[i] == '_')) i++
+                    while (i < text.length && text[i].isDigit()) i++
                     val len = i - start
-                    tokens += ((len + 2) / 3).coerceAtLeast(1)
+                    tokens += ((len + 1) / 2).coerceAtLeast(1)
+                }
+                c.isLetter() || c == '_' -> {
+                    val start = i
+                    var humps = 0
+                    i++
+                    while (i < text.length && (text[i].isLetterOrDigit() || text[i] == '_')) {
+                        if ((text[i].isUpperCase() && text[i - 1].isLowerCase()) || text[i] == '_') {
+                            humps++
+                        }
+                        i++
+                    }
+                    val len = i - start
+                    tokens += (((len + 1) / 2.6f) + humps * 0.45f).coerceAtLeast(1f)
                 }
                 c == '\n' -> {
-                    tokens += 0.6f
+                    tokens += 0.85f
                     i++
                 }
                 c.isWhitespace() -> {
+                    val start = i
                     while (i < text.length && text[i].isWhitespace() && text[i] != '\n') i++
-                    tokens += 0.45f
+                    val spaces = i - start
+                    tokens += ((spaces + 1) / 2f).coerceAtLeast(0.55f)
                 }
                 else -> {
-                    tokens += 1.0f
+                    tokens += if (c.code > 127) 1.5f else 1.0f
                     i++
                 }
             }
         }
-        return (tokens * 1.08f).toInt() + 6
+        // Account for Gemma BPE fragmentation on syntax + chat template markers
+        return (tokens * 1.18f).toInt() + 24
     }
 
     fun compactTextToTokenLimit(text: String, maxTokens: Int): String {
@@ -196,22 +212,22 @@ object TokenBudget {
         maxTotalInputTokens: Int = SAFE_MAX_INPUT_TOKENS
     ): FittedConversation {
         var trimmed = false
-        val safeSystem = if (estimateTokens(systemInstruction) > 780) {
+        val safeSystem = if (estimateTokens(systemInstruction) > 720) {
             trimmed = true
-            compactTextToTokenLimit(systemInstruction, 780)
+            compactTextToTokenLimit(systemInstruction, 720)
         } else {
             systemInstruction
         }
-        val sysTokens = estimateTokens(safeSystem) + 24
+        val sysTokens = estimateTokens(safeSystem) + 32
 
-        val promptCap = (maxTotalInputTokens - sysTokens).coerceAtLeast(450)
+        val promptCap = (maxTotalInputTokens - sysTokens).coerceAtLeast(420)
         val safeUserPrompt = if (estimateTokens(userPrompt) > promptCap) {
             trimmed = true
             compactTextToTokenLimit(userPrompt, promptCap)
         } else {
             userPrompt
         }
-        val userTokens = estimateTokens(safeUserPrompt) + 16
+        val userTokens = estimateTokens(safeUserPrompt) + 24
 
         var remaining = (maxTotalInputTokens - sysTokens - userTokens).coerceAtLeast(0)
         val keptHistory = mutableListOf<Pair<String, String>>()

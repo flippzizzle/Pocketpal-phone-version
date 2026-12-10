@@ -612,4 +612,184 @@ class StudioReliabilityTest {
         assertTrue(workspace.readFile(proj, "game.js").contains("Math.max(10, 20));"))
         workspace.deleteProject(proj)
     }
+
+    @Test
+    fun `search replace blocks and malformed multiline json tool calls parse and patch accurately`() {
+        val modelOut = """
+            FILE: app.js
+            <<<<<<< SEARCH
+            const title = 'Broken';
+            =======
+            const title = 'Fixed App';
+            >>>>>>> REPLACE
+
+            ```tool_call
+            {"tool": "edit_file", "args": {"file": "index.html", "old": "<h1 id=\"t\">Old
+Line</h1>", "new": "<h1 id=\"t\">New</h1>",}}
+            ```
+        """.trimIndent()
+
+        val calls = StudioToolParser.parseToolCalls(modelOut)
+        assertEquals(2, calls.size)
+        assertEquals("patch_file", calls[0].tool)
+        assertEquals("patch_file", calls[1].tool)
+
+        val exec = StudioToolExecutor(
+            mapOf(
+                "index.html" to "<!DOCTYPE html><html><body><h1 id=\"t\">Old\nLine</h1><script src=\"app.js\"></script></body></html>",
+                "app.js" to "const title = 'Broken';\ndocument.getElementById('t').textContent = title;"
+            )
+        )
+        assertTrue(exec.execute(calls[0]).success)
+        assertTrue(exec.execute(calls[1]).success)
+        val updated = exec.snapshotWorkingFiles()
+        assertTrue(updated["app.js"]!!.contains("Fixed App"))
+        assertTrue(updated["index.html"]!!.contains("<h1 id=\"t\">New</h1>"))
+    }
+
+    @Test
+    fun `extractor handles unclosed trailing fence, arrow functions vs css, and web validator enforces offline and link rules`() {
+        val streamedCutoff = """
+            Build `app.js` for the dashboard:
+            ```javascript
+            const renderCard = (title) => ({ title, ok: true });
+            const el = document.getElementById('card');
+            if (el) { el.textContent = renderCard('Ready').title; }
+        """.trimIndent()
+
+        val bundle = CodeBundleExtractor.extract(streamedCutoff)
+        assertNotNull(bundle)
+        assertTrue("app.js" in bundle!!.files)
+
+        // WebCodeValidator catches unlinked JS, inline <script> bad ID, classic ESM syntax, and external CDN URLs
+        val badWeb = mapOf(
+            "index.html" to """
+                <!DOCTYPE html>
+                <html>
+                <head><script src="https://cdn.example.com/lib.js"></script></head>
+                <body>
+                  <div id="ok"></div>
+                  <script>
+                    import { x } from './extra.js';
+                    document.getElementById('ghost').textContent = x;
+                  </script>
+                </body>
+                </html>
+            """.trimIndent(),
+            "extra.js" to "export const x = 42;"
+        )
+        val report = WebCodeValidator.validateProjectFiles(badWeb)
+        assertFalse(report.isValid)
+        assertTrue(report.errors.any { it.code == "EXTERNAL_CDN_BLOCKED" })
+        assertTrue(report.issues.any { it.code == "UNLINKED_JS_FILE" })
+        assertTrue(report.errors.any { it.code == "MISSING_DOM_ID" })
+        assertTrue(report.errors.any { it.code == "CLASSIC_SCRIPT_ESM_SYNTAX" })
+    }
+
+    @Test
+    fun `web app builder cleans leftover starter files, retries empty extract, and rejects blank canvas`() = runTest {
+        val webProj = workspace.createProject(
+            name = "Starter Polluted",
+            description = "Blank starter",
+            template = com.example.studio.ProjectTemplate.BLANK
+        )
+        assertTrue(workspace.listProjectFiles(webProj).any { it.name == "game.js" })
+
+        var calls = 0
+        val webClient = object : StudioInferenceClient {
+            override fun isReady() = true
+            override fun activeModelLabel() = "WebApp-Builder"
+            override suspend fun generate(
+                systemInstruction: String,
+                historyTurns: List<Pair<String, String>>,
+                userPrompt: String,
+                useCodingPreset: Boolean,
+                onChunk: suspend (String) -> Unit
+            ): GenerationResult {
+                calls++
+                val text = if (calls == 1) {
+                    "Sure, let me generate that for you!" // empty first reply -> must trigger retry
+                } else {
+                    """
+                    index.html:
+                    ```html
+                    <!DOCTYPE html><html><head><title>Tracker</title><link rel="stylesheet" href="style.css"></head><body><main id="app"><h1 id="heading">Hi</h1></main><script src="app.js"></script></body></html>
+                    ```
+                    style.css:
+                    ```css
+                    :root { --bg: #0f172a; } body { margin: 0; background: var(--bg); color: #fff; }
+                    ```
+                    app.js:
+                    ```javascript
+                    const app = document.getElementById('app');
+                    const h = document.getElementById('heading');
+                    if (app && h) { h.textContent = 'Tracker Ready'; }
+                    ```
+                    """.trimIndent()
+                }
+                return GenerationResult(text = text, ttftMs = 5L, tokensPerSec = 60f)
+            }
+        }
+
+        val webReport = StudioRepairOrchestrator(workspace, webClient).runCreateAndVerifyGame(
+            project = webProj,
+            gameIdeaPrompt = "Create a habit tracker webpage",
+            targetPlatformLabel = "Web Page / App (HTML5+CSS+JS)",
+            extraMemoryBlock = "",
+            maxContextChars = 6000,
+            useCodingPreset = true,
+            previewVerifier = { _, _ ->
+                PreviewVerificationResult(readyState = "complete", domNodeCount = 4, canvasCount = 0, canvasPainted = true, passed = true)
+            },
+            onProgress = {}
+        )
+        assertEquals(RepairOutcomeStatus.VERIFIED_FIXED, webReport.outcomeStatus)
+        assertEquals(2, calls)
+        val diskFiles = workspace.listProjectFiles(webProj).map { it.name }
+        assertTrue("app.js" in diskFiles)
+        assertFalse("Leftover game.js from BLANK template must be removed", "game.js" in diskFiles)
+        workspace.deleteProject(webProj)
+
+        // Blank canvas rejection check: canvasCount=1 with canvasPainted=false must NOT pass VERIFIED_FIXED
+        val canvasProj = workspace.createProject(
+            name = "Blank Canvas Check",
+            description = "Canvas check",
+            template = com.example.studio.ProjectTemplate.BLANK
+        )
+        val blankClient = object : StudioInferenceClient {
+            override fun isReady() = true
+            override fun activeModelLabel() = "BlankCanvas"
+            override suspend fun generate(
+                systemInstruction: String,
+                historyTurns: List<Pair<String, String>>,
+                userPrompt: String,
+                useCodingPreset: Boolean,
+                onChunk: suspend (String) -> Unit
+            ): GenerationResult = GenerationResult(
+                text = """```tool_call
+                {"tool":"patch_file","args":{"name":"game.js","search":"ctx.fillRect(0,0,0,0)","replace":"ctx.fillRect(0,0,0,0)"}}
+                ```""".trimIndent(),
+                ttftMs = 4L,
+                tokensPerSec = 50f
+            )
+        }
+        val eval = com.example.studio.RepairDeltaComparator.evaluate(
+            preValidation = com.example.studio.ValidationReport(emptyList()),
+            preRuntimeErrors = emptyList(),
+            postValidation = com.example.studio.ValidationReport(emptyList()),
+            postVerification = PreviewVerificationResult(
+                readyState = "complete",
+                domNodeCount = 2,
+                canvasCount = 1,
+                nonZeroCanvasCount = 1,
+                canvasPainted = false,
+                passed = false
+            ),
+            isWebProject = true
+        )
+        assertFalse(eval.isZeroErrorVerified)
+        assertTrue(eval.reason.contains("blank", ignoreCase = true))
+        workspace.deleteProject(canvasProj)
+        assertNotNull(blankClient.activeModelLabel())
+    }
 }

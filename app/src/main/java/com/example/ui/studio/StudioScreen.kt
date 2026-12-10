@@ -1,6 +1,7 @@
 package com.example.ui.studio
 
 import android.annotation.SuppressLint
+import android.view.View
 import android.webkit.ConsoleMessage
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -13,6 +14,7 @@ import android.webkit.WebViewClient
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -36,6 +38,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.AutoFixHigh
@@ -53,7 +56,6 @@ import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Science
 import androidx.compose.material.icons.filled.SportsEsports
 import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.Undo
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -77,6 +79,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -87,8 +90,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -190,7 +195,7 @@ fun StudioScreen(
                                 }
                             )
                             DropdownMenuItem(
-                                text = { Text("+ Build New Game with AI") },
+                                text = { Text("+ Build Page / Game with AI") },
                                 onClick = {
                                     showProjectPicker = false
                                     showBuildGameDialog = true
@@ -314,13 +319,16 @@ fun StudioScreen(
         // Keep LivePreviewPane mounted at full viewport dimensions so autonomous repair & self-test
         // can execute real WebView smoke checks without tab-switching flicker.
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            val isPreviewVisible = uiState.activePane == StudioPane.PREVIEW
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .alpha(if (uiState.activePane == StudioPane.PREVIEW) 1f else 0f)
+                    .alpha(if (isPreviewVisible) 1f else 0f)
             ) {
                 LivePreviewPane(
                     html = uiState.previewHtml,
+                    projectFiles = uiState.allProjectFiles,
+                    isVisiblePane = isPreviewVisible,
                     reloadNonce = uiState.previewNonce,
                     errorCount = errorCount,
                     lastVerification = uiState.lastVerification,
@@ -339,6 +347,7 @@ fun StudioScreen(
                     CodeEditorPane(
                         uiState = uiState,
                         onSelectFile = { viewModel.selectFile(it) },
+                        onJumpToError = { file, line -> viewModel.jumpToFileAndLine(file, line) },
                         onAddFile = { showNewFileDialog = true },
                         onDeleteFile = { viewModel.deleteFile(it) },
                         onTextChanged = { viewModel.onEditorTextChanged(it) },
@@ -359,6 +368,7 @@ fun StudioScreen(
                         onOpenBuildGame = { showBuildGameDialog = true },
                         onOpenHistory = { showHistoryDialog = true },
                         onOpenSelfTest = { showSelfTestDialog = true },
+                        onJumpToError = { file, line -> viewModel.jumpToFileAndLine(file, line) },
                         onPromptChanged = { viewModel.updateAiPrompt(it) },
                         onAskAi = { viewModel.askAiCodingAssistant(it) },
                         onAutoFix = {
@@ -570,29 +580,29 @@ fun StudioScreen(
         var selectedPlatform by remember { mutableStateOf(uiState.targetPlatform) }
         AlertDialog(
             onDismissRequest = { showBuildGameDialog = false },
-            title = { Text("Build & Verify HTML5 Game") },
+            title = { Text("AI Studio Builder") },
             text = {
                 Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        "PocketPal generates clean HTML/CSS/JS files using the Coding Preset, tests them in Preview, and automatically fixes any syntax/runtime errors.",
+                        "PocketPal generates complete HTML/CSS/JS pages, games, or Anbernic RG35XXSP apps using the Coding Preset, validates syntax, and runs live Preview verification.",
                         style = MaterialTheme.typography.bodySmall
                     )
                     OutlinedTextField(
                         value = gameTitle,
                         onValueChange = { gameTitle = it },
-                        label = { Text("Game Name") },
-                        placeholder = { Text("e.g. Fruit Path Explorer") },
+                        label = { Text("Project Name") },
+                        placeholder = { Text("e.g. Pixel Dungeon or Habit Tracker") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth().testTag("build_game_name_input")
                     )
                     OutlinedTextField(
                         value = gameIdea,
                         onValueChange = { gameIdea = it },
-                        label = { Text("What should happen in the game?") },
-                        placeholder = { Text("Collect fruit in a procedural maze with touch + D-pad controls, score & restart") },
+                        label = { Text("What should PocketPal build?") },
+                        placeholder = { Text("Procedural 4x4 puzzle game, retro RG35XXSP shooter, or responsive web dashboard") },
                         minLines = 3,
                         maxLines = 5,
                         modifier = Modifier.fillMaxWidth().testTag("build_game_idea_input")
@@ -611,7 +621,7 @@ fun StudioScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        val idea = gameIdea.trim().ifEmpty { "Playable procedural arcade game called ${gameTitle.ifBlank { "Arcade Runner" }}" }
+                        val idea = gameIdea.trim().ifEmpty { "Interactive ${selectedPlatform.label} project called ${gameTitle.ifBlank { "Studio Creation" }}" }
                         showBuildGameDialog = false
                         viewModel.runBuildNewGameWithAi(gameTitle, idea, selectedPlatform)
                     },
@@ -629,6 +639,7 @@ fun StudioScreen(
 private fun CodeEditorPane(
     uiState: StudioUiState,
     onSelectFile: (String) -> Unit,
+    onJumpToError: (String, Int?) -> Unit,
     onAddFile: () -> Unit,
     onDeleteFile: (String) -> Unit,
     onTextChanged: (String) -> Unit,
@@ -636,6 +647,35 @@ private fun CodeEditorPane(
     onUndo: () -> Unit,
     onOpenDebug: () -> Unit
 ) {
+    var editorFieldValue by remember(uiState.activeFileName) {
+        mutableStateOf(TextFieldValue(uiState.editorText))
+    }
+
+    LaunchedEffect(uiState.editorText, uiState.activeFileName) {
+        if (editorFieldValue.text != uiState.editorText) {
+            val safePos = editorFieldValue.selection.start.coerceIn(0, uiState.editorText.length)
+            editorFieldValue = TextFieldValue(uiState.editorText, TextRange(safePos))
+        }
+    }
+
+    LaunchedEffect(uiState.editorJumpNonce, uiState.editorTargetLine, uiState.activeFileName) {
+        val targetLine = uiState.editorTargetLine ?: return@LaunchedEffect
+        val text = uiState.editorText
+        var offset = 0
+        var line = 1
+        while (line < targetLine && offset < text.length) {
+            val nl = text.indexOf('\n', startIndex = offset)
+            if (nl < 0) {
+                offset = text.length
+                break
+            }
+            offset = nl + 1
+            line++
+        }
+        val clamped = offset.coerceIn(0, text.length)
+        editorFieldValue = TextFieldValue(text, TextRange(clamped))
+    }
+
     Column(modifier = Modifier.fillMaxSize()) {
         LazyRow(
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
@@ -671,7 +711,7 @@ private fun CodeEditorPane(
                     AssistChip(
                         onClick = onUndo,
                         label = { Text("Rollback") },
-                        leadingIcon = { Icon(Icons.Default.Undo, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = null, modifier = Modifier.size(16.dp)) }
                     )
                 }
             }
@@ -688,7 +728,15 @@ private fun CodeEditorPane(
         ) {
             quickSymbols.forEach { sym ->
                 Surface(
-                    onClick = { onTextChanged(uiState.editorText + sym) },
+                    onClick = {
+                        val current = editorFieldValue
+                        val start = minOf(current.selection.start, current.selection.end).coerceIn(0, current.text.length)
+                        val end = maxOf(current.selection.start, current.selection.end).coerceIn(start, current.text.length)
+                        val updatedText = current.text.substring(0, start) + sym + current.text.substring(end)
+                        val newCursor = start + sym.length
+                        editorFieldValue = TextFieldValue(updatedText, TextRange(newCursor))
+                        onTextChanged(updatedText)
+                    },
                     shape = RoundedCornerShape(8.dp),
                     color = MaterialTheme.colorScheme.surface
                 ) {
@@ -704,6 +752,9 @@ private fun CodeEditorPane(
 
         val lineCount = remember(uiState.editorText) { uiState.editorText.count { it == '\n' } + 1 }
         val staticErrors = uiState.validationReport?.errors.orEmpty()
+        val runtimeErrors = remember(uiState.debugLogs) {
+            uiState.debugLogs.filter { it.severity == ConsoleSeverity.ERROR }
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -717,12 +768,12 @@ private fun CodeEditorPane(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                if (staticErrors.isNotEmpty()) {
+                if (staticErrors.isNotEmpty() || runtimeErrors.isNotEmpty()) {
                     Text(
-                        "${staticErrors.size} static syntax error(s) — tap Debug",
+                        "${staticErrors.size + runtimeErrors.size} error(s) — tap chip to jump or open Debug",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.pointerInput(Unit) { detectTapGestures(onTap = { onOpenDebug() }) }
+                        modifier = Modifier.clickable { onOpenDebug() }
                     )
                 }
             }
@@ -743,9 +794,38 @@ private fun CodeEditorPane(
             }
         }
 
+        if (staticErrors.isNotEmpty() || runtimeErrors.isNotEmpty()) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                items(staticErrors.take(5)) { err ->
+                    val loc = if (err.line != null) "${err.fileName}:${err.line}" else err.fileName
+                    AssistChip(
+                        onClick = { onJumpToError(err.fileName, err.line) },
+                        label = { Text(loc, fontFamily = JetBrainsMonoFontFamily, style = MaterialTheme.typography.labelSmall) }
+                    )
+                }
+                items(runtimeErrors.take(4)) { log ->
+                    if (log.mappedFile.isNotBlank()) {
+                        AssistChip(
+                            onClick = { onJumpToError(log.mappedFile, log.mappedLine) },
+                            label = { Text(log.displayLocation, fontFamily = JetBrainsMonoFontFamily, style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                }
+            }
+        }
+
         OutlinedTextField(
-            value = uiState.editorText,
-            onValueChange = onTextChanged,
+            value = editorFieldValue,
+            onValueChange = { nextVal ->
+                val textChanged = nextVal.text != editorFieldValue.text
+                editorFieldValue = nextVal
+                if (textChanged) {
+                    onTextChanged(nextVal.text)
+                }
+            },
             textStyle = TextStyle(
                 fontFamily = JetBrainsMonoFontFamily,
                 fontSize = 13.sp,
@@ -764,6 +844,8 @@ private fun CodeEditorPane(
 @Composable
 private fun LivePreviewPane(
     html: String,
+    projectFiles: Map<String, String>,
+    isVisiblePane: Boolean,
     reloadNonce: Int,
     errorCount: Int,
     lastVerification: com.example.studio.PreviewVerificationResult?,
@@ -777,6 +859,7 @@ private fun LivePreviewPane(
 ) {
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     val latestNonce by rememberUpdatedState(reloadNonce)
+    val latestProjectFiles by rememberUpdatedState(projectFiles)
     val latestConsoleLog by rememberUpdatedState(onConsoleLog)
     val latestSmokeCompleted by rememberUpdatedState(onSmokeTestCompleted)
 
@@ -900,9 +983,31 @@ private fun LivePreviewPane(
                                 view: WebView,
                                 request: WebResourceRequest
                             ): WebResourceResponse? {
-                                val url = request.url?.toString()?.lowercase().orEmpty()
-                                if (url.endsWith("/favicon.ico") || url.contains("favicon.ico")) {
+                                val rawUrl = request.url?.toString().orEmpty()
+                                val lower = rawUrl.lowercase()
+                                if (lower.endsWith("/favicon.ico") || lower.contains("favicon.ico")) {
                                     return WebResourceResponse("image/x-icon", "UTF-8", ByteArrayInputStream(ByteArray(0)))
+                                }
+                                if (lower.startsWith("https://pocketpal.local/")) {
+                                    val relPath = rawUrl.substringAfter("https://pocketpal.local/")
+                                        .substringBefore('?')
+                                        .substringBefore('#')
+                                        .trimStart('/')
+                                    val localContent = latestProjectFiles[relPath]
+                                    if (localContent != null) {
+                                        val mime = when (relPath.substringAfterLast('.', "").lowercase()) {
+                                            "html", "htm" -> "text/html"
+                                            "css" -> "text/css"
+                                            "js" -> "application/javascript"
+                                            "json" -> "application/json"
+                                            "svg" -> "image/svg+xml"
+                                            else -> "text/plain"
+                                        }
+                                        return WebResourceResponse(mime, "UTF-8", ByteArrayInputStream(localContent.toByteArray(Charsets.UTF_8)))
+                                    }
+                                } else if (lower.startsWith("http://") || lower.startsWith("https://")) {
+                                    // Keep preview 100% offline-sandboxed so stray external requests never hang
+                                    return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
                                 }
                                 return super.shouldInterceptRequest(view, request)
                             }
@@ -942,6 +1047,14 @@ private fun LivePreviewPane(
                     }
                 },
                 update = { webView ->
+                    val targetVis = if (isVisiblePane) View.VISIBLE else View.INVISIBLE
+                    if (webView.visibility != targetVis) {
+                        webView.visibility = targetVis
+                    }
+                    webView.isEnabled = isVisiblePane
+                    webView.isFocusable = isVisiblePane
+                    webView.isFocusableInTouchMode = isVisiblePane
+
                     val tag = "nonce:$reloadNonce:${html.hashCode()}"
                     if (webView.tag != tag && html.isNotEmpty()) {
                         webView.tag = tag
@@ -1028,6 +1141,7 @@ private fun DebugAndAiPane(
     onOpenBuildGame: () -> Unit,
     onOpenHistory: () -> Unit,
     onOpenSelfTest: () -> Unit,
+    onJumpToError: (String, Int?) -> Unit,
     onPromptChanged: (String) -> Unit,
     onAskAi: (String?) -> Unit,
     onAutoFix: () -> Unit,
@@ -1087,7 +1201,11 @@ private fun DebugAndAiPane(
                             "• $loc — ${err.message}",
                             fontFamily = JetBrainsMonoFontFamily,
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onJumpToError(err.fileName, err.line) }
+                                .padding(vertical = 2.dp)
                         )
                     }
                 }
@@ -1152,14 +1270,22 @@ private fun DebugAndAiPane(
                             text = "[${log.lastTimestamp}] ${log.severity.name}$locTag$countTag: ${log.message}",
                             fontFamily = JetBrainsMonoFontFamily,
                             style = MaterialTheme.typography.bodySmall,
-                            color = color
+                            color = color,
+                            modifier = if (log.mappedFile.isNotBlank()) {
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onJumpToError(log.mappedFile, log.mappedLine) }
+                                    .padding(vertical = 2.dp)
+                            } else {
+                                Modifier.fillMaxWidth()
+                            }
                         )
                     }
                 }
             }
         }
 
-        // Autonomous Repair, Build Game & Diagnostic Buttons (scrollable row prevents clipping on narrow screens)
+        // Autonomous repair, AI Builder & Diagnostic Buttons (scrollable row prevents clipping on narrow screens)
         LazyRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1185,7 +1311,7 @@ private fun DebugAndAiPane(
                 ) {
                     Icon(Icons.Default.SportsEsports, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Build Game", maxLines = 1)
+                    Text("AI Builder", maxLines = 1)
                 }
             }
             item {
@@ -1272,7 +1398,7 @@ private fun DebugAndAiPane(
             OutlinedTextField(
                 value = uiState.aiPrompt,
                 onValueChange = onPromptChanged,
-                placeholder = { Text("Build a game or modify ${uiState.activeFileName}...") },
+                placeholder = { Text("Build a web page, game, Anbernic app, or edit ${uiState.activeFileName}...") },
                 singleLine = true,
                 modifier = Modifier.weight(1f).testTag("studio_ai_prompt_input")
             )

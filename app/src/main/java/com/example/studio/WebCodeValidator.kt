@@ -7,7 +7,7 @@ package com.example.studio
 object WebCodeValidator {
 
     private val allowedFileNameRegex = Regex("^[a-zA-Z0-9._-]+$")
-    private val supportedExtensions = setOf("html", "htm", "css", "js", "json", "py", "sh", "c", "h", "cpp", "lua", "txt", "md")
+    private val supportedExtensions = setOf("html", "htm", "css", "js", "json", "svg", "py", "sh", "c", "h", "cpp", "lua", "txt", "md")
 
     fun isValidSafeFileName(fileName: String): Boolean {
         val clean = fileName.trim()
@@ -38,14 +38,21 @@ object WebCodeValidator {
             !trimmed.contains("<html", ignoreCase = true) &&
             !trimmed.contains("<body", ignoreCase = true) &&
             !trimmed.contains("<canvas", ignoreCase = true) &&
-            !trimmed.contains("<div", ignoreCase = true)
+            !trimmed.contains("<div", ignoreCase = true) &&
+            !trimmed.contains("<main", ignoreCase = true) &&
+            !trimmed.contains("<section", ignoreCase = true) &&
+            !trimmed.contains("<header", ignoreCase = true) &&
+            !trimmed.contains("<svg", ignoreCase = true)
         val looksLikePureCss = Regex("""(?m)^\s*[#.*a-zA-Z0-9_-][^{}\n]{0,60}\s*\{[^}]*:[^}]*\}""").containsMatchIn(trimmed) &&
             !trimmed.contains("<html", ignoreCase = true) &&
             !trimmed.contains("function ") &&
             !trimmed.contains("const ") &&
             !trimmed.contains("let ") &&
             !trimmed.contains("var ") &&
-            !trimmed.contains("document.")
+            !trimmed.contains("=>") &&
+            !trimmed.contains("class ") &&
+            !trimmed.contains("document.") &&
+            !Regex("""\b[a-zA-Z_$][a-zA-Z0-9_$]*\s*=\s*\{""").containsMatchIn(trimmed)
 
         return when (ext) {
             "html", "htm" -> {
@@ -77,7 +84,7 @@ object WebCodeValidator {
                 } else null
             }
             "js" -> {
-                if (hasHtmlDoc || Regex("""^\s*<(?:!DOCTYPE|html|head|body|div|style|script)\b""", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)) {
+                if (hasHtmlDoc || Regex("""^\s*<(?:!DOCTYPE|html|head|body|div|style|script|main|section)\b""", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)) {
                     ValidationIssue(
                         fileName, 1, ValidationSeverity.ERROR, "TYPE_MISMATCH_HTML_IN_JS",
                         "HTML document/markup cannot be written into JavaScript file '$fileName'."
@@ -129,31 +136,112 @@ object WebCodeValidator {
             }
         }
 
-        // Cross-file DOM id reference check for JS files if index.html is present
+        // Cross-file DOM id + script linkage checks when index.html is present
         val indexHtml = files["index.html"]
-        if (indexHtml != null && htmlIds.isNotEmpty()) {
-            files.filterKeys { it.endsWith(".js", ignoreCase = true) }.forEach { (jsName, jsContent) ->
+        if (indexHtml != null) {
+            val allJsSources = buildList {
+                files.filterKeys { it.endsWith(".js", ignoreCase = true) }.forEach { (jsName, jsContent) ->
+                    add(Triple(jsName, jsContent, 1))
+                }
+                val inlineScriptRegex = Regex("""<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)</script>""", RegexOption.IGNORE_CASE)
+                inlineScriptRegex.findAll(indexHtml).forEach { m ->
+                    add(Triple("index.html", m.groupValues[1], lineNumberAt(indexHtml, m.range.first)))
+                }
+            }
+
+            if (htmlIds.isNotEmpty() || indexHtml.contains("<body", ignoreCase = true)) {
                 val getIdRegex = Regex("""document\.getElementById\(\s*["']([^"']+)["']\s*\)""")
-                getIdRegex.findAll(jsContent).forEach { match ->
-                    val targetId = match.groupValues[1]
-                    if (targetId !in htmlIds && !indexHtml.contains("id=\"$targetId\"") && !indexHtml.contains("id='$targetId'")) {
-                        // Also check if JS dynamically creates that id
-                        val createdInJs = jsContent.contains(".id = '$targetId'") || jsContent.contains(".id = \"$targetId\"")
-                        if (!createdInJs) {
-                            val line = lineNumberAt(jsContent, match.range.first)
+                allJsSources.forEach { (srcFile, jsContent, baseLine) ->
+                    getIdRegex.findAll(jsContent).forEach { match ->
+                        val targetId = match.groupValues[1]
+                        if (targetId !in htmlIds &&
+                            !indexHtml.contains("id=\"$targetId\"") &&
+                            !indexHtml.contains("id='$targetId'")
+                        ) {
+                            val createdInJs = jsContent.contains(".id = '$targetId'") ||
+                                jsContent.contains(".id = \"$targetId\"") ||
+                                jsContent.contains("id=\"$targetId\"") ||
+                                jsContent.contains("id='$targetId'") ||
+                                jsContent.contains("setAttribute('id', '$targetId'") ||
+                                jsContent.contains("setAttribute(\"id\", \"$targetId\"")
+                            if (!createdInJs) {
+                                val line = baseLine + lineNumberAt(jsContent, match.range.first) - 1
+                                issues.add(
+                                    ValidationIssue(
+                                        fileName = srcFile,
+                                        line = line,
+                                        severity = ValidationSeverity.ERROR,
+                                        code = "MISSING_DOM_ID",
+                                        message = "getElementById('$targetId') references an id that does not exist in index.html."
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Warn if a JS file exists in project (e.g. game.js / app.js) but index.html never loads it
+            val esmRegex = Regex("""(?m)^\s*(?:import\s+.+\s+from\s+["']|export\s+(?:default|function|const|let|class)\b)""")
+            files.keys.filter { it.endsWith(".js", ignoreCase = true) }.forEach { jsFile ->
+                val scriptSrcRegex = Regex("""<script\b[^>]*\bsrc\s*=\s*["'][^"']*${Regex.escape(jsFile)}(?:[?#][^"']*)?["']""", RegexOption.IGNORE_CASE)
+                val isReferenced = scriptSrcRegex.containsMatchIn(indexHtml)
+                val isImportedByOtherJs = files.entries.any { (other, text) ->
+                    other.endsWith(".js", ignoreCase = true) && other != jsFile && text.contains(jsFile)
+                }
+                if (!isReferenced && !isImportedByOtherJs) {
+                    issues.add(
+                        ValidationIssue(
+                            fileName = "index.html",
+                            line = null,
+                            severity = ValidationSeverity.WARNING,
+                            code = "UNLINKED_JS_FILE",
+                            message = "Project contains '$jsFile', but index.html does not include <script src=\"$jsFile\"></script>."
+                        )
+                    )
+                } else if (isReferenced) {
+                    // Classic <script src="file.js"> without type="module" fails on ESM import/export
+                    val loadedAsModule = Regex("""<script[^>]*type\s*=\s*["']module["'][^>]*src\s*=\s*["'][^"']*${Regex.escape(jsFile)}""", RegexOption.IGNORE_CASE)
+                        .containsMatchIn(indexHtml) ||
+                        Regex("""<script[^>]*src\s*=\s*["'][^"']*${Regex.escape(jsFile)}[^"']*["'][^>]*type\s*=\s*["']module["']""", RegexOption.IGNORE_CASE)
+                            .containsMatchIn(indexHtml)
+                    if (!loadedAsModule) {
+                        val jsContent = files[jsFile].orEmpty()
+                        val esmMatch = esmRegex.find(jsContent)
+                        if (esmMatch != null) {
                             issues.add(
                                 ValidationIssue(
-                                    fileName = jsName,
-                                    line = line,
+                                    fileName = jsFile,
+                                    line = lineNumberAt(jsContent, esmMatch.range.first),
                                     severity = ValidationSeverity.ERROR,
-                                    code = "MISSING_DOM_ID",
-                                    message = "getElementById('$targetId') references an id that does not exist in index.html."
+                                    code = "CLASSIC_SCRIPT_ESM_SYNTAX",
+                                    message = "Classic <script src=\"$jsFile\"> cannot use ES module `import`/`export` syntax without `type=\"module\"`."
                                 )
                             )
                         }
                     }
                 }
             }
+
+            // Also catch inline <script> without type="module" using ES module import/export syntax
+            Regex("""<script(?![^>]*\bsrc=)(?![^>]*type\s*=\s*["']module["'])[^>]*>([\s\S]*?)</script>""", RegexOption.IGNORE_CASE)
+                .findAll(indexHtml)
+                .forEach { m ->
+                    val body = m.groupValues[1]
+                    val esmMatch = esmRegex.find(body)
+                    if (esmMatch != null) {
+                        val errLine = lineNumberAt(indexHtml, m.range.first) + lineNumberAt(body, esmMatch.range.first) - 1
+                        issues.add(
+                            ValidationIssue(
+                                fileName = "index.html",
+                                line = errLine,
+                                severity = ValidationSeverity.ERROR,
+                                code = "CLASSIC_SCRIPT_ESM_SYNTAX",
+                                message = "Inline <script> cannot use ES module `import`/`export` syntax without `type=\"module\"`."
+                            )
+                        )
+                    }
+                }
         }
 
         return ValidationReport(issues)
@@ -161,8 +249,13 @@ object WebCodeValidator {
 
     fun validateHtml(fileName: String, html: String, existingFiles: Set<String>): List<ValidationIssue> {
         val issues = mutableListOf<ValidationIssue>()
-        if (!html.contains("<html", ignoreCase = true) && !html.contains("<body", ignoreCase = true) && !html.contains("<canvas", ignoreCase = true)) {
-            issues.add(ValidationIssue(fileName, 1, ValidationSeverity.WARNING, "HTML_MINIMAL", "HTML lacks <html>/<body>/<canvas> tags."))
+        if (!html.contains("<html", ignoreCase = true) &&
+            !html.contains("<body", ignoreCase = true) &&
+            !html.contains("<canvas", ignoreCase = true) &&
+            !html.contains("<main", ignoreCase = true) &&
+            !html.contains("<svg", ignoreCase = true)
+        ) {
+            issues.add(ValidationIssue(fileName, 1, ValidationSeverity.WARNING, "HTML_MINIMAL", "HTML lacks <html>/<body>/<canvas>/<main> tags."))
         }
 
         // Verify <script> and <style> blocks are cleanly paired
@@ -178,31 +271,61 @@ object WebCodeValidator {
             issues.add(ValidationIssue(fileName, null, ValidationSeverity.ERROR, "UNCLOSED_STYLE_TAG", "Mismatched <style> ($styleOpens) and </style> ($styleCloses) tags."))
         }
 
+        // Check mandatory container tags balance (canvas / button)
+        listOf("canvas", "button").forEach { tag ->
+            val opens = Regex("<$tag\\b[^>]*>", RegexOption.IGNORE_CASE).findAll(html).count()
+            val closes = Regex("</$tag>", RegexOption.IGNORE_CASE).findAll(html).count()
+            if (opens != closes) {
+                issues.add(ValidationIssue(fileName, null, ValidationSeverity.ERROR, "UNCLOSED_${tag.uppercase()}_TAG", "Mismatched <$tag> ($opens) and </$tag> ($closes) tags."))
+            }
+        }
+
+        // Block external CDN script/stylesheet dependencies (apps must run offline on device & Anbernic)
+        Regex("""<(?:script|link)\b[^>]*(?:src|href)\s*=\s*["'](https?://[^"']+)["']""", RegexOption.IGNORE_CASE).findAll(html).forEach { m ->
+            issues.add(
+                ValidationIssue(
+                    fileName, lineNumberAt(html, m.range.first), ValidationSeverity.ERROR,
+                    "EXTERNAL_CDN_BLOCKED", "External network dependency '${m.groupValues[1].take(60)}' breaks offline execution; use self-contained code."
+                )
+            )
+        }
+
         // Validate referenced local assets exist
-        Regex("""<link\s+[^>]*href=["']([^"']+\.css)["'][^>]*>""", RegexOption.IGNORE_CASE).findAll(html).forEach { m ->
+        Regex("""<link\s+[^>]*href=["']([^"'?#]+\.css)(?:[?#][^"']*)?["'][^>]*>""", RegexOption.IGNORE_CASE).findAll(html).forEach { m ->
             val ref = m.groupValues[1].removePrefix("./")
             if (!ref.startsWith("http") && ref !in existingFiles) {
                 issues.add(
                     ValidationIssue(
-                        fileName, lineNumberAt(html, m.range.first), ValidationSeverity.WARNING,
+                        fileName, lineNumberAt(html, m.range.first), ValidationSeverity.ERROR,
                         "MISSING_CSS_REF", "Referenced stylesheet '$ref' was not found in project."
                     )
                 )
             }
         }
-        Regex("""<script\s+[^>]*src=["']([^"']+\.js)["'][^>]*>""", RegexOption.IGNORE_CASE).findAll(html).forEach { m ->
+        Regex("""<script\s+[^>]*src=["']([^"'?#]+\.js)(?:[?#][^"']*)?["'][^>]*>""", RegexOption.IGNORE_CASE).findAll(html).forEach { m ->
             val ref = m.groupValues[1].removePrefix("./")
             if (!ref.startsWith("http") && ref !in existingFiles) {
                 issues.add(
                     ValidationIssue(
-                        fileName, lineNumberAt(html, m.range.first), ValidationSeverity.WARNING,
+                        fileName, lineNumberAt(html, m.range.first), ValidationSeverity.ERROR,
                         "MISSING_JS_REF", "Referenced script '$ref' was not found in project."
                     )
                 )
             }
         }
 
-        // Validate inline <script> blocks
+        // Validate inline <style> and <script> blocks
+        val inlineStyleRegex = Regex("""<style[^>]*>([\s\S]*?)</style>""", RegexOption.IGNORE_CASE)
+        inlineStyleRegex.findAll(html).forEach { m ->
+            val cssBody = m.groupValues[1]
+            if (cssBody.isNotBlank()) {
+                val baseLine = lineNumberAt(html, m.range.first)
+                validateCss(fileName, cssBody).forEach { cssIssue ->
+                    issues.add(cssIssue.copy(line = cssIssue.line?.let { baseLine + it - 1 } ?: baseLine))
+                }
+            }
+        }
+
         val inlineScriptRegex = Regex("""<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)</script>""", RegexOption.IGNORE_CASE)
         inlineScriptRegex.findAll(html).forEach { m ->
             val jsBody = m.groupValues[1]

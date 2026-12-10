@@ -15,6 +15,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 enum class ProjectTemplate(val label: String, val description: String) {
+    WEB_APP("Interactive Web Page / App", "Responsive modern HTML5 + CSS Grid/Flexbox + vanilla JS web app or utility (mobile & desktop friendly)."),
     RG35XXSP_PROCEDURAL_HTML("RG35XXSP Procedural Dungeon (HTML5)", "Self-contained 640x480 procedural HTML5 dungeon with canvas pixel sprites, WebAudio SFX & D-pad/ABXY controls."),
     RG35XXSP_NATIVE_PYGAME("RG35XXSP Native App (launch.sh + Pygame)", "Standalone native Linux app bundle (launch.sh + main.py) for muOS, Knulli, and Stock Anbernic OS."),
     SIDE_SCROLLER("Side-Scroller Runner", "Mobile touch side-scroller with scrolling world, platforms, coins, obstacles, and jump/move controls."),
@@ -149,6 +150,22 @@ class ProjectWorkspaceManager(
             writeAtomicText(file, normalizedText)
         }
         projectDao.update(project.copy(updatedAt = System.currentTimeMillis()))
+    }
+
+    /**
+     * Replaces all visible project files cleanly (removing leftover starter files that are not part
+     * of the newly generated project bundle while keeping checkpoints & debug history intact).
+     */
+    suspend fun replaceAllProjectFiles(project: CodingProjectEntity, files: Map<String, String>) = withContext(Dispatchers.IO) {
+        val dir = File(projectsRoot, project.rootDirName)
+        if (dir.exists()) {
+            dir.listFiles()?.forEach { f ->
+                if (f.isFile && !f.name.startsWith(".") && f.name !in files.keys) {
+                    f.delete()
+                }
+            }
+        }
+        writeMultipleFiles(project, files)
     }
 
     /**
@@ -580,20 +597,50 @@ class ProjectWorkspaceManager(
                     } else {
                         window.__pocketpalFrameTickOk = true;
                     }
+                    // Lightweight safe input smoke exercise to surface keydown handler bugs before verification completes
+                    setTimeout(function() {
+                        try {
+                            window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', code: 'ArrowRight', bubbles: true }));
+                            window.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowRight', code: 'ArrowRight', bubbles: true }));
+                        } catch (_) {}
+                    }, 160);
                     window.__pocketpalCheckStateNow = function() {
                         var canvases = Array.prototype.slice.call(document.querySelectorAll('canvas'));
                         var nonZero = 0;
                         var ctxOk = true;
+                        var painted = canvases.length === 0;
                         for (var i = 0; i < canvases.length; i++) {
                             var c = canvases[i];
-                            if ((c.width || c.clientWidth || 0) > 0 && (c.height || c.clientHeight || 0) > 0) {
+                            var cw = c.width || c.clientWidth || 0;
+                            var ch = c.height || c.clientHeight || 0;
+                            if (cw > 0 && ch > 0) {
                                 nonZero++;
                             }
                             try {
-                                if (!c.getContext('2d') && !c.getContext('webgl')) {
+                                var g2d = c.getContext('2d');
+                                if (g2d) {
+                                    var sw = Math.min(cw, 240), sh = Math.min(ch, 240);
+                                    if (sw > 0 && sh > 0) {
+                                        var d = g2d.getImageData(0, 0, sw, sh).data;
+                                        var nonEmpty = false;
+                                        var firstR = d[0], firstG = d[1], firstB = d[2], firstA = d[3];
+                                        for (var p = 0; p < d.length; p += 16) {
+                                            if (d[p + 3] > 0) nonEmpty = true;
+                                            if (d[p] !== firstR || d[p + 1] !== firstG || d[p + 2] !== firstB || d[p + 3] !== firstA) {
+                                                painted = true;
+                                                break;
+                                            }
+                                        }
+                                        if (nonEmpty && (firstR !== 0 || firstG !== 0 || firstB !== 0)) painted = true;
+                                    }
+                                } else if (c.getContext('webgl') || c.getContext('webgl2')) {
+                                    painted = true;
+                                } else {
                                     ctxOk = false;
                                 }
-                            } catch (err) { ctxOk = false; }
+                            } catch (err) {
+                                ctxOk = false;
+                            }
                         }
                         var bodyLen = document.body ? document.body.querySelectorAll('*').length : 0;
                         var textLen = document.body && document.body.innerText ? document.body.innerText.trim().length : 0;
@@ -603,6 +650,7 @@ class ProjectWorkspaceManager(
                             canvasCount: canvases.length,
                             nonZeroCanvasCount: nonZero,
                             context2dOk: ctxOk,
+                            canvasPainted: painted,
                             frameTickOk: Boolean(window.__pocketpalFrameTickOk),
                             errorCount: window.__pocketpalErrors.length,
                             errors: window.__pocketpalErrors.slice(0, 12)
@@ -612,7 +660,7 @@ class ProjectWorkspaceManager(
                 </script>
             """.trimIndent()
             workingHtml = if (workingHtml.contains("<head>", ignoreCase = true)) {
-                workingHtml.replaceFirst(Regex("<head>", RegexOption.IGNORE_CASE), "<head>\n<!--POCKETPAL_BRIDGE_START-->\n$bridgeScript\n<!--POCKETPAL_BRIDGE_END-->")
+                workingHtml.replaceFirst(Regex("<head>", RegexOption.IGNORE_CASE), "<head><!--POCKETPAL_BRIDGE_START-->\n$bridgeScript\n<!--POCKETPAL_BRIDGE_END-->")
             } else {
                 "<!--POCKETPAL_BRIDGE_START-->\n$bridgeScript\n<!--POCKETPAL_BRIDGE_END-->\n$workingHtml"
             }
@@ -620,7 +668,7 @@ class ProjectWorkspaceManager(
 
         // Tokenize and substitute <link href="*.css"> and <script src="*.js"> while recording exact line ranges
         val assetRegex = Regex(
-            """(<link\s+[^>]*href=["']([^"']+\.css)["'][^>]*>)|(<script\s+[^>]*src=["']([^"']+\.js)["'][^>]*>\s*</script>)|(<!--POCKETPAL_BRIDGE_START-->[\s\S]*?<!--POCKETPAL_BRIDGE_END-->)""",
+            """(<link\s+[^>]*href=["']([^"'?#]+\.css)(?:[?#][^"']*)?["'][^>]*>)|(<script\s+[^>]*src=["']([^"'?#]+\.js)(?:[?#][^"']*)?["'][^>]*>\s*</script>)|(<!--POCKETPAL_BRIDGE_START-->[\s\S]*?<!--POCKETPAL_BRIDGE_END-->)""",
             RegexOption.IGNORE_CASE
         )
 
@@ -665,7 +713,7 @@ class ProjectWorkspaceManager(
                             isInternalBridge = true
                         )
                     )
-                    // Bridge was injected synthetically; do not advance htmlOrigLine beyond 0
+                    // Bridge was injected synthetically without external newlines; htmlOrigLine stays exact
                 }
                 cssRef.isNotEmpty() -> {
                     val cssFile = safeResolve(project, cssRef)
@@ -692,7 +740,7 @@ class ProjectWorkspaceManager(
                 jsRef.isNotEmpty() -> {
                     val jsFile = safeResolve(project, jsRef)
                     if (jsFile != null && jsFile.exists()) {
-                        val jsText = jsFile.readText()
+                        val jsText = jsFile.readText().replace("</script>", "<\\/script>", ignoreCase = true)
                         combined.append("<script>\n")
                         val jStart = currentLine()
                         combined.append(jsText)
@@ -789,6 +837,84 @@ class ProjectWorkspaceManager(
     }
 
     private fun templateFiles(title: String, template: ProjectTemplate): Map<String, String> = when (template) {
+        ProjectTemplate.WEB_APP -> mapOf(
+            "index.html" to """
+                <!DOCTYPE html>
+                <html lang="en">
+                <head>
+                  <meta charset="UTF-8" />
+                  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+                  <title>$title</title>
+                  <link rel="stylesheet" href="style.css" />
+                </head>
+                <body>
+                  <main class="shell">
+                    <header class="hero">
+                      <span class="badge">OFFLINE WEB STUDIO</span>
+                      <h1>$title</h1>
+                      <p class="subtitle">Responsive interactive web app running 100% offline.</p>
+                    </header>
+                    <section class="card">
+                      <label for="taskInput">Quick Note or Item</label>
+                      <div class="input-row">
+                        <input id="taskInput" type="text" placeholder="Type something to add..." />
+                        <button id="addBtn" type="button">Add</button>
+                      </div>
+                      <ul id="itemList" class="list"></ul>
+                    </section>
+                  </main>
+                  <script src="app.js"></script>
+                </body>
+                </html>
+            """.trimIndent(),
+            "style.css" to """
+                :root { --bg: #0b1120; --card: #111827; --border: #1e293b; --accent: #38bdf8; --text: #f8fafc; --muted: #94a3b8; }
+                * { box-sizing: border-box; margin: 0; padding: 0; }
+                body { background: radial-gradient(circle at top, #172554, var(--bg) 55%); color: var(--text); font-family: system-ui, sans-serif; min-height: 100vh; padding: 20px; }
+                .shell { max-width: 680px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+                .hero { padding: 20px; background: rgba(17,24,39,0.85); border: 1px solid var(--border); border-radius: 16px; }
+                .badge { display: inline-block; font-size: 11px; font-weight: 700; letter-spacing: 0.08em; color: var(--accent); background: rgba(56,189,248,0.14); padding: 4px 10px; border-radius: 999px; margin-bottom: 8px; }
+                .subtitle { color: var(--muted); margin-top: 6px; font-size: 14px; }
+                .card { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 18px; display: flex; flex-direction: column; gap: 12px; }
+                .input-row { display: flex; gap: 8px; }
+                input { flex: 1; background: #0f172a; border: 1px solid var(--border); color: var(--text); border-radius: 10px; padding: 10px 12px; font-size: 15px; }
+                button { background: var(--accent); color: #082f49; border: none; border-radius: 10px; padding: 10px 16px; font-weight: 700; cursor: pointer; }
+                .list { list-style: none; display: flex; flex-direction: column; gap: 8px; }
+                .list li { display: flex; justify-content: space-between; align-items: center; background: #0f172a; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border); }
+            """.trimIndent(),
+            "app.js" to """
+                const input = document.getElementById('taskInput');
+                const addBtn = document.getElementById('addBtn');
+                const list = document.getElementById('itemList');
+                const items = ['Tap Preview to interact', 'Edit HTML, CSS & JS in Studio'];
+
+                function render() {
+                  list.innerHTML = '';
+                  items.forEach((txt, i) => {
+                    const li = document.createElement('li');
+                    const span = document.createElement('span');
+                    span.textContent = txt;
+                    const del = document.createElement('button');
+                    del.type = 'button';
+                    del.textContent = 'Remove';
+                    del.onclick = () => { items.splice(i, 1); render(); };
+                    li.appendChild(span);
+                    li.appendChild(del);
+                    list.appendChild(li);
+                  });
+                }
+
+                addBtn.addEventListener('click', () => {
+                  const val = input.value.trim();
+                  if (!val) return;
+                  items.unshift(val);
+                  input.value = '';
+                  render();
+                });
+                console.log('$title web app ready');
+                render();
+            """.trimIndent()
+        )
         ProjectTemplate.RG35XXSP_PROCEDURAL_HTML -> AnbernicTemplates.proceduralHtmlDungeon(title)
         ProjectTemplate.RG35XXSP_NATIVE_PYGAME -> AnbernicTemplates.nativePygameApp(title)
         ProjectTemplate.SIDE_SCROLLER -> mapOf(

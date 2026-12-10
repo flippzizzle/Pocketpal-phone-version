@@ -99,8 +99,13 @@ object StudioContextBuilder {
             }
         }.trim()
 
+        val effectiveTokenBudget = if (maxBudgetChars >= 10_000) {
+            maxOf(maxTokenBudget, (maxBudgetChars / 4).coerceAtMost(2_900))
+        } else {
+            maxTokenBudget
+        }
         val headerTokens = TokenBudget.estimateTokens(headerSection)
-        var remainingTokens = (maxTokenBudget - headerTokens).coerceAtLeast(520)
+        var remainingTokens = (effectiveTokenBudget - headerTokens).coerceAtLeast(520)
         var remainingChars = (maxBudgetChars - headerSection.length).coerceAtLeast(1800)
 
         val priorityOrder = allFiles.keys.sortedWith(
@@ -330,18 +335,62 @@ object TargetedPatcher {
 
 object StudioToolParser {
 
-    private val fencedJsonRegex = Regex("```(?:tool_call|tool|json)?\\s*\\n([\\s\\S]*?)```", RegexOption.IGNORE_CASE)
+    private val fencedJsonRegex = Regex("```(?:tool_call|tool|json)\\s*\\n([\\s\\S]*?)```", RegexOption.IGNORE_CASE)
+    private val patchBlockRegex = Regex(
+        """(?:```(?:patch|diff)?[^\n]*?(?:file\s*=\s*["']?([a-zA-Z0-9._-]+)["']?)?\s*\n|(?:^|\n)[ \t]*(?:#{1,4}\s*|\*\*|FILE:\s*)?`?([a-zA-Z0-9._-]+\.(?:html|htm|css|js|py|sh|c|h|cpp|lua|json|svg|txt|md))`?\*{0,2}:?[ \t]*\n)[ \t]*<<<<<<<\s*SEARCH\s*\n([\s\S]*?)\n[ \t]*=======\s*\n([\s\S]*?)\n[ \t]*>>>>>>>\s*REPLACE(?:\s*```)?""",
+        setOf(RegexOption.IGNORE_CASE)
+    )
+    private val xmlPatchRegex = Regex(
+        """<patch\s+(?:file|name)=["']([^"']+)["']\s*>\s*<search>([\s\S]*?)</search>\s*<replace>([\s\S]*?)</replace>\s*</patch>""",
+        RegexOption.IGNORE_CASE
+    )
 
     fun parseToolCalls(modelOutput: String): List<ToolCallRequest> {
         val calls = mutableListOf<ToolCallRequest>()
 
-        // 1. Parse any fenced json / tool_call blocks
+        // 1. JSON-free SEARCH/REPLACE blocks (highest reliability for local 4B models!)
+        patchBlockRegex.findAll(modelOutput).forEach { m ->
+            val fileName = m.groupValues[1].ifBlank { m.groupValues[2] }.trim()
+            val search = m.groupValues[3]
+            val replace = m.groupValues[4]
+            if (fileName.isNotEmpty() && search.isNotEmpty()) {
+                calls.add(
+                    ToolCallRequest(
+                        tool = "patch_file",
+                        args = JSONObject().apply {
+                            put("name", fileName)
+                            put("search", search)
+                            put("replace", replace)
+                        }
+                    )
+                )
+            }
+        }
+        xmlPatchRegex.findAll(modelOutput).forEach { m ->
+            val fileName = m.groupValues[1].trim()
+            val search = m.groupValues[2].trim('\n', '\r')
+            val replace = m.groupValues[3].trim('\n', '\r')
+            if (fileName.isNotEmpty() && search.isNotEmpty()) {
+                calls.add(
+                    ToolCallRequest(
+                        tool = "patch_file",
+                        args = JSONObject().apply {
+                            put("name", fileName)
+                            put("search", search)
+                            put("replace", replace)
+                        }
+                    )
+                )
+            }
+        }
+
+        // 2. Parse any fenced json / tool_call blocks (with tolerant sanitization for unescaped newlines/trailing commas)
         fencedJsonRegex.findAll(modelOutput).forEach { match ->
             parseJsonPayload(match.groupValues[1].trim(), calls)
         }
         if (calls.isNotEmpty()) return calls
 
-        // 2. Fallback: scan top-level JSON objects containing "tool"
+        // 3. Fallback: scan top-level JSON objects containing "tool"
         var idx = 0
         while (idx < modelOutput.length) {
             val braceStart = modelOutput.indexOf('{', startIndex = idx)
@@ -363,29 +412,78 @@ object StudioToolParser {
     private fun parseJsonPayload(raw: String, out: MutableList<ToolCallRequest>) {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return
-        runCatching {
-            if (trimmed.startsWith("[")) {
-                val arr = JSONArray(trimmed)
-                for (i in 0 until arr.length()) {
-                    arr.optJSONObject(i)?.let { obj -> extractToolObj(obj)?.let(out::add) }
-                }
-            } else if (trimmed.startsWith("{")) {
-                val obj = JSONObject(trimmed)
-                if (obj.has("tool_calls")) {
-                    val arr = obj.optJSONArray("tool_calls") ?: JSONArray()
+        val attempts = listOf(trimmed, sanitizeTolerantJson(trimmed))
+        for (candidate in attempts) {
+            val ok = runCatching {
+                if (candidate.startsWith("[")) {
+                    val arr = JSONArray(candidate)
                     for (i in 0 until arr.length()) {
-                        arr.optJSONObject(i)?.let { item -> extractToolObj(item)?.let(out::add) }
+                        arr.optJSONObject(i)?.let { obj -> extractToolObj(obj)?.let(out::add) }
                     }
-                } else {
-                    extractToolObj(obj)?.let(out::add)
+                } else if (candidate.startsWith("{")) {
+                    val obj = JSONObject(candidate)
+                    if (obj.has("tool_calls")) {
+                        val arr = obj.optJSONArray("tool_calls") ?: JSONArray()
+                        for (i in 0 until arr.length()) {
+                            arr.optJSONObject(i)?.let { item -> extractToolObj(item)?.let(out::add) }
+                        }
+                    } else {
+                        extractToolObj(obj)?.let(out::add)
+                    }
                 }
-            }
+                true
+            }.getOrDefault(false)
+            if (ok && out.isNotEmpty()) return
         }
     }
 
+    /**
+     * Repairs common JSON formatting slips from quantized 4B models:
+     * literal newlines/tabs inside JSON string values and trailing commas before } or ].
+     */
+    private fun sanitizeTolerantJson(raw: String): String {
+        val sb = StringBuilder(raw.length + 32)
+        var inString = false
+        var escaped = false
+        for (i in raw.indices) {
+            val c = raw[i]
+            if (escaped) {
+                sb.append(c)
+                escaped = false
+                continue
+            }
+            if (inString) {
+                when (c) {
+                    '\\' -> {
+                        sb.append(c)
+                        escaped = true
+                    }
+                    '"' -> {
+                        sb.append(c)
+                        inString = false
+                    }
+                    '\n' -> sb.append("\\n")
+                    '\r' -> Unit
+                    '\t' -> sb.append("\\t")
+                    else -> sb.append(c)
+                }
+            } else {
+                if (c == '"') inString = true
+                sb.append(c)
+            }
+        }
+        return sb.toString().replace(Regex(",\\s*([}\\]])"), "$1")
+    }
+
     private fun extractToolObj(obj: JSONObject): ToolCallRequest? {
-        val name = obj.optString("tool", "").trim().lowercase()
-        if (name.isEmpty()) return null
+        val rawName = obj.optString("tool", "").trim().lowercase()
+        if (rawName.isEmpty()) return null
+        val name = when (rawName) {
+            "edit_file", "apply_patch", "patch" -> "patch_file"
+            "update_file", "create_file", "save_file" -> "write_file"
+            "read", "open_file" -> "read_file"
+            else -> rawName
+        }
         val args = obj.optJSONObject("args") ?: obj.optJSONObject("arguments") ?: obj
         return ToolCallRequest(tool = name, args = args)
     }
@@ -428,6 +526,10 @@ class StudioToolExecutor(
 
     fun snapshotWorkingFiles(): Map<String, String> = workingFiles.toMap()
 
+    private fun extractFileNameArg(args: JSONObject): String = listOf("name", "file", "filename", "file_path", "path")
+        .firstNotNullOfOrNull { key -> args.optString(key, "").trim().takeIf { it.isNotEmpty() } }
+        .orEmpty()
+
     fun execute(call: ToolCallRequest): ToolExecutionOutcome {
         val args = call.args
         return when (call.tool) {
@@ -440,7 +542,7 @@ class StudioToolExecutor(
             }
 
             "read_file" -> {
-                val name = args.optString("name", args.optString("file", "")).trim()
+                val name = extractFileNameArg(args)
                 val content = workingFiles[name]
                     ?: return ToolExecutionOutcome(call.tool, false, output = "File '$name' not found. Available: ${workingFiles.keys.joinToString(", ")}")
                 val startLine = args.optInt("startLine", 1)
@@ -457,7 +559,7 @@ class StudioToolExecutor(
                 if (query.isEmpty()) {
                     return ToolExecutionOutcome(call.tool, false, output = "search_files requires a non-empty 'query'.")
                 }
-                val targetFile = args.optString("name", "").trim()
+                val targetFile = extractFileNameArg(args)
                 val filesToSearch = if (targetFile.isNotEmpty()) {
                     workingFiles.filterKeys { it == targetFile }
                 } else {
@@ -480,9 +582,9 @@ class StudioToolExecutor(
             }
 
             "patch_file" -> {
-                val name = args.optString("name", args.optString("file", "")).trim()
-                val search = args.optString("search", "")
-                val replace = args.optString("replace", "")
+                val name = extractFileNameArg(args)
+                val search = args.optString("search", args.optString("old", args.optString("old_text", "")))
+                val replace = args.optString("replace", args.optString("new", args.optString("new_text", "")))
                 if (!WebCodeValidator.isValidSafeFileName(name)) {
                     return ToolExecutionOutcome(call.tool, false, output = "Rejected invalid filename '$name'.")
                 }
@@ -497,7 +599,7 @@ class StudioToolExecutor(
             }
 
             "replace_lines" -> {
-                val name = args.optString("name", args.optString("file", "")).trim()
+                val name = extractFileNameArg(args)
                 val startLine = args.optInt("startLine", -1)
                 val endLine = args.optInt("endLine", -1)
                 val newContent = args.optString("newContent", args.optString("replace", ""))
@@ -515,7 +617,7 @@ class StudioToolExecutor(
             }
 
             "write_file", "create_file" -> {
-                val name = args.optString("name", args.optString("file", "")).trim()
+                val name = extractFileNameArg(args)
                 val content = args.optString("content", "")
                 if (!WebCodeValidator.isValidSafeFileName(name)) {
                     return ToolExecutionOutcome(call.tool, false, output = "Rejected unsafe or invalid filename '$name'.")

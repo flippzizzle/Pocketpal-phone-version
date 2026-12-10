@@ -47,6 +47,7 @@ import org.json.JSONObject
 enum class StudioPane { CODE, PREVIEW, AI_DEBUG }
 
 enum class StudioTargetPlatform(val label: String) {
+    WEB_PAGE("Web Page / App (HTML5+CSS+JS)"),
     HTML5_TOUCH("HTML5 Procedural + Touch"),
     RG35XXSP_HTML5("RG35XXSP HTML5 (640x480)"),
     RG35XXSP_NATIVE("RG35XXSP Native (launch.sh)")
@@ -55,10 +56,13 @@ enum class StudioTargetPlatform(val label: String) {
 data class StudioUiState(
     val selectedProject: CodingProjectEntity? = null,
     val files: List<ProjectFileItem> = emptyList(),
+    val allProjectFiles: Map<String, String> = emptyMap(),
     val activeFileName: String = "index.html",
     val editorText: String = "",
     val previousEditorText: String? = null,
     val hasUnsavedChanges: Boolean = false,
+    val editorTargetLine: Int? = null,
+    val editorJumpNonce: Int = 0,
     val previewHtml: String = "",
     val previewLineMappings: List<SourceLineMapping> = emptyList(),
     val previewNonce: Int = 0,
@@ -149,17 +153,19 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
             val history = workspace.loadDebugHistory(project)
 
             val targetFile = files.firstOrNull { it.name == "main.py" }?.name
+                ?: files.firstOrNull { it.name == "app.js" }?.name
                 ?: files.firstOrNull { it.name == "game.js" }?.name
                 ?: files.firstOrNull()?.name
                 ?: "index.html"
             val text = allContents[targetFile] ?: workspace.readFile(project, targetFile)
             val bundle = workspace.buildPreviewHtmlWithSourceMap(project)
-            val inferredPlatform = inferTargetPlatform(project, files)
+            val inferredPlatform = inferTargetPlatform(project, files, allContents)
 
             _uiState.update {
                 it.copy(
                     selectedProject = project,
                     files = files,
+                    allProjectFiles = allContents,
                     activeFileName = targetFile,
                     editorText = text,
                     previousEditorText = null,
@@ -180,12 +186,20 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
         }
     }
 
-    private fun inferTargetPlatform(project: CodingProjectEntity, files: List<ProjectFileItem>): StudioTargetPlatform {
+    private fun inferTargetPlatform(
+        project: CodingProjectEntity,
+        files: List<ProjectFileItem>,
+        allContents: Map<String, String> = emptyMap()
+    ): StudioTargetPlatform {
         val hasWeb = files.any { it.name == "index.html" }
         val hasNative = files.any { it.name == "launch.sh" || it.name.endsWith(".py") || it.name.endsWith(".c") }
+        val indexText = allContents["index.html"].orEmpty()
+        val looksLikeWebApp = project.templateType == ProjectTemplate.WEB_APP.name ||
+            (files.any { it.name == "app.js" } && !indexText.contains("<canvas", ignoreCase = true))
         return when {
             !hasWeb && (hasNative || project.templateType.contains("NATIVE")) -> StudioTargetPlatform.RG35XXSP_NATIVE
             project.templateType.contains("RG35XXSP") -> StudioTargetPlatform.RG35XXSP_HTML5
+            looksLikeWebApp -> StudioTargetPlatform.WEB_PAGE
             else -> StudioTargetPlatform.HTML5_TOUCH
         }
     }
@@ -211,20 +225,33 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
     }
 
     fun selectFile(fileName: String) {
+        jumpToFileAndLine(fileName, line = null)
+    }
+
+    fun jumpToFileAndLine(fileName: String, line: Int?) {
         val project = _uiState.value.selectedProject ?: return
         viewModelScope.launch {
-            if (_uiState.value.hasUnsavedChanges) {
+            if (_uiState.value.hasUnsavedChanges && _uiState.value.activeFileName != fileName) {
                 workspace.writeFile(project, _uiState.value.activeFileName, _uiState.value.editorText)
             }
-            val text = workspace.readFile(project, fileName)
+            val text = if (_uiState.value.activeFileName == fileName && _uiState.value.hasUnsavedChanges) {
+                _uiState.value.editorText
+            } else {
+                workspace.readFile(project, fileName)
+            }
             val files = workspace.listProjectFiles(project)
-            val validation = WebCodeValidator.validateProjectFiles(workspace.readAllProjectFiles(project))
+            val allContents = workspace.readAllProjectFiles(project)
+            val validation = WebCodeValidator.validateProjectFiles(allContents)
             _uiState.update {
                 it.copy(
                     files = files,
+                    allProjectFiles = allContents,
                     activeFileName = fileName,
                     editorText = text,
-                    hasUnsavedChanges = false,
+                    hasUnsavedChanges = it.activeFileName == fileName && it.hasUnsavedChanges,
+                    editorTargetLine = line,
+                    editorJumpNonce = if (line != null) it.editorJumpNonce + 1 else it.editorJumpNonce,
+                    activePane = StudioPane.CODE,
                     validationReport = validation
                 )
             }
@@ -251,6 +278,7 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
             _uiState.update {
                 it.copy(
                     files = files,
+                    allProjectFiles = allContents,
                     hasUnsavedChanges = false,
                     previewHtml = bundle.html,
                     previewLineMappings = bundle.lineMappings,
@@ -372,6 +400,7 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
         if (parsed.domNodeCount == 0) notes.add("DOM appears empty (0 elements)")
         if (parsed.canvasCount > 0 && parsed.nonZeroCanvasCount == 0) notes.add("Canvas size is 0x0")
         if (!parsed.context2dOk) notes.add("Canvas context unavailable")
+        if (parsed.canvasCount > 0 && !parsed.canvasPainted) notes.add("Canvas did not draw any visible pixels")
         if (currentErrors.isNotEmpty()) notes.add("${currentErrors.size} runtime console error(s) captured")
         if (notes.isEmpty()) {
             notes.add("DOM (${parsed.domNodeCount} nodes), canvas (${parsed.nonZeroCanvasCount}/${parsed.canvasCount}), RAF=${parsed.frameTickOk} OK")
@@ -381,7 +410,7 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
             currentErrors.isEmpty() && parsed.domNodeCount > 0
         } else {
             parsed.domNodeCount > 0 &&
-                (parsed.canvasCount == 0 || parsed.nonZeroCanvasCount > 0) &&
+                (parsed.canvasCount == 0 || (parsed.nonZeroCanvasCount > 0 && parsed.canvasPainted)) &&
                 parsed.context2dOk &&
                 currentErrors.isEmpty()
         }
@@ -439,7 +468,8 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
         val clean = code.trim()
         val targetFile = when {
             clean.contains("<!DOCTYPE", ignoreCase = true) || clean.contains("<html", ignoreCase = true) -> "index.html"
-            clean.contains("{") && !clean.contains("function") && clean.contains(":") && !clean.contains("const ") -> "style.css"
+            clean.contains("{") && !clean.contains("function") && clean.contains(":") &&
+                !clean.contains("const ") && !clean.contains("=>") && !clean.contains("class ") -> "style.css"
             else -> _uiState.value.activeFileName
         }
         val project = _uiState.value.selectedProject ?: return
@@ -563,9 +593,10 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                 )
 
                 val files = workspace.listProjectFiles(project)
+                val allContents = workspace.readAllProjectFiles(project)
                 val activeName = _uiState.value.activeFileName.takeIf { f -> files.any { it.name == f } }
                     ?: files.firstOrNull()?.name ?: "index.html"
-                val editorContent = workspace.readFile(project, activeName)
+                val editorContent = allContents[activeName] ?: workspace.readFile(project, activeName)
                 val checkpoints = workspace.listCheckpoints(project)
                 val history = workspace.loadDebugHistory(project)
                 val bundle = workspace.buildPreviewHtmlWithSourceMap(project)
@@ -574,6 +605,7 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                     it.copy(
                         isAiGenerating = false,
                         files = files,
+                        allProjectFiles = allContents,
                         activeFileName = activeName,
                         editorText = editorContent,
                         hasUnsavedChanges = false,
@@ -627,6 +659,7 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                 name = cleanName,
                 description = idea.take(120),
                 template = when (chosenPlatform) {
+                    StudioTargetPlatform.WEB_PAGE -> ProjectTemplate.WEB_APP
                     StudioTargetPlatform.RG35XXSP_NATIVE -> ProjectTemplate.RG35XXSP_NATIVE_PYGAME
                     StudioTargetPlatform.RG35XXSP_HTML5 -> ProjectTemplate.RG35XXSP_PROCEDURAL_HTML
                     StudioTargetPlatform.HTML5_TOUCH -> ProjectTemplate.BLANK
@@ -636,7 +669,7 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
 
             val settings = app.settingsStore.settingsFlow.first()
             val retrieved = app.memoryRetriever.retrieveForQuery(
-                query = "html5 game development $idea",
+                query = "html5 coding app game $idea",
                 maxResults = 3,
                 maxCharsBudget = 600
             )
@@ -680,10 +713,12 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                 )
 
                 val files = workspace.listProjectFiles(starterProject)
-                val activeName = files.firstOrNull { it.name == "game.js" }?.name
+                val allContents = workspace.readAllProjectFiles(starterProject)
+                val activeName = files.firstOrNull { it.name == "app.js" }?.name
+                    ?: files.firstOrNull { it.name == "game.js" }?.name
                     ?: files.firstOrNull { it.name == "main.py" }?.name
                     ?: files.firstOrNull()?.name ?: "index.html"
-                val editorContent = workspace.readFile(starterProject, activeName)
+                val editorContent = allContents[activeName] ?: workspace.readFile(starterProject, activeName)
                 val checkpoints = workspace.listCheckpoints(starterProject)
                 val history = workspace.loadDebugHistory(starterProject)
                 val bundle = workspace.buildPreviewHtmlWithSourceMap(starterProject)
@@ -692,6 +727,7 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                     it.copy(
                         isAiGenerating = false,
                         files = files,
+                        allProjectFiles = allContents,
                         activeFileName = activeName,
                         editorText = editorContent,
                         hasUnsavedChanges = false,
@@ -714,7 +750,7 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                     it.copy(
                         isAiGenerating = false,
                         repairProgress = null,
-                        statusMessage = "AI game build cancelled."
+                        statusMessage = "AI build cancelled."
                     )
                 }
             }
@@ -731,17 +767,34 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
         if (task.isEmpty() || _uiState.value.isAiGenerating) return
 
         // Route bug-fix requests through full autonomous repair & verify loop;
-        // route new game creation requests through the dedicated verified HTML5 game builder!
+        // route new page/app/game creation requests through the dedicated verified Studio builder!
         val lower = task.lowercase()
         if (lower.contains("fix") || lower.contains("bug") || lower.contains("error") || lower.contains("repair")) {
             runAutonomousAiFix(task)
             return
         }
-        val isCreateGamePrompt = (lower.contains("create ") || lower.contains("build ") || lower.contains("make ") ||
-            lower.contains("generate ") || lower.contains("new game")) &&
-            (lower.contains("game") || lower.contains("html") || lower.contains("arcade") || lower.contains("rpg") || lower.contains("puzzle"))
-        if (isCreateGamePrompt) {
-            runBuildNewGameWithAi(projectName = "", gameIdea = task)
+        val hasCreateVerb = lower.contains("create ") || lower.contains("build ") || lower.contains("make ") ||
+            lower.contains("generate ") || lower.contains("new game") || lower.contains("new app") || lower.contains("new page")
+        val hasTargetNoun = lower.contains("game") || lower.contains("html") || lower.contains("webpage") ||
+            lower.contains("web page") || lower.contains("website") || lower.contains("web app") ||
+            lower.contains("dashboard") || lower.contains("calculator") || lower.contains("app") ||
+            lower.contains("arcade") || lower.contains("rpg") || lower.contains("puzzle")
+        if (hasCreateVerb && hasTargetNoun) {
+            val inferredCreatePlatform = when {
+                lower.contains("anbernic") || lower.contains("rg35xxsp") -> {
+                    if (lower.contains("native") || lower.contains("pygame") || lower.contains("launch.sh")) {
+                        StudioTargetPlatform.RG35XXSP_NATIVE
+                    } else {
+                        StudioTargetPlatform.RG35XXSP_HTML5
+                    }
+                }
+                (lower.contains("webpage") || lower.contains("web page") || lower.contains("website") ||
+                    lower.contains("dashboard") || lower.contains("calculator")) && !lower.contains("game") -> {
+                    StudioTargetPlatform.WEB_PAGE
+                }
+                else -> _uiState.value.targetPlatform
+            }
+            runBuildNewGameWithAi(projectName = "", gameIdea = task, targetPlatform = inferredCreatePlatform)
             return
         }
 
@@ -763,17 +816,19 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
 
             val targetPlatform = _uiState.value.targetPlatform
             val systemPrompt = buildString {
-                appendLine("You are PocketPal Coding & Game Studio Assistant running locally on Android.")
+                appendLine("You are PocketPal Coding & Web Studio Assistant running locally on Android.")
                 appendLine("NEVER rely on external URLs, CDNs, or external image files.")
                 when (targetPlatform) {
+                    StudioTargetPlatform.WEB_PAGE ->
+                        appendLine("Target: Responsive HTML5 + CSS Grid/Flexbox + Vanilla JS web page/app (`index.html`, `style.css`, `app.js`). Use semantic HTML, `:root` CSS variables, inline `<svg>` if needed, and null-safe DOM selectors.")
                     StudioTargetPlatform.HTML5_TOUCH ->
-                        appendLine("Target: Self-contained HTML5 game. Use procedural maps/Canvas art + `touch-action: none` + `pointerdown`/`pointermove`/`pointerup`.")
+                        appendLine("Target: Self-contained HTML5 game. Use procedural maps/Canvas art + `touch-action: none` + `pointerdown`/`pointermove`/`pointerup` + delta-time `requestAnimationFrame`.")
                     StudioTargetPlatform.RG35XXSP_HTML5 ->
                         appendLine("Target: Anbernic RG35XXSP 640x480 (4:3) HTML5 game with Arrow keys, KeyZ/KeyX/KeyA/KeyS, Enter/Shift, gamepad API & touch buttons.")
                     StudioTargetPlatform.RG35XXSP_NATIVE ->
                         appendLine("Target: Standalone Native Anbernic RG35XXSP Linux app (`launch.sh` + `main.py` Pygame 640x480 + `pygame.joystick`).")
                 }
-                appendLine("Label every file clearly before its ``` code block (index.html, style.css, game.js or launch.sh, main.py). Never put JS in index.html or HTML in game.js.")
+                appendLine("Label every file clearly before its ``` code block (index.html, style.css, app.js/game.js or launch.sh, main.py), or use FILE: + SEARCH/REPLACE blocks for small edits.")
                 if (retrieved.formattedBlock.isNotBlank()) {
                     appendLine()
                     appendLine(retrieved.formattedBlock)
@@ -878,6 +933,7 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                 _uiState.update {
                     it.copy(
                         files = files,
+                        allProjectFiles = allContents,
                         activeFileName = activeName,
                         previousEditorText = backupText,
                         editorText = newText,
@@ -911,6 +967,7 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                 _uiState.update {
                     it.copy(
                         files = files,
+                        allProjectFiles = allContents,
                         activeFileName = activeName,
                         editorText = editorContent,
                         previousEditorText = null,
@@ -1119,6 +1176,7 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                 canvasCount = obj.optInt("canvasCount", 0),
                 nonZeroCanvasCount = obj.optInt("nonZeroCanvasCount", 0),
                 context2dOk = obj.optBoolean("context2dOk", true),
+                canvasPainted = obj.optBoolean("canvasPainted", true),
                 frameTickOk = obj.optBoolean("frameTickOk", false)
             )
         }.getOrDefault(PreviewVerificationResult(readyState = "parse_error", passed = false))

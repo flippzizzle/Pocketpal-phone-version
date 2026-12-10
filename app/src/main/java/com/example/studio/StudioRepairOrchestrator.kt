@@ -164,10 +164,12 @@ object RepairDeltaComparator {
                     reason = "Regression: introduced new runtime error (${newlyIntroduced.first()})."
                 )
             }
-            val zeroErrors = postSigs.isEmpty() && postVerification.passed
-            val improved = postSigs.size < preSigs.size || (preSigs.isEmpty() && zeroErrors)
+            val canvasBlank = postVerification.canvasCount > 0 && !postVerification.canvasPainted
+            val zeroErrors = postSigs.isEmpty() && postVerification.passed && !canvasBlank
+            val improved = (postSigs.size < preSigs.size && !canvasBlank) || (preSigs.isEmpty() && zeroErrors)
             val reason = when {
                 zeroErrors -> "Verified fixed: 0 static errors, 0 runtime errors, DOM & canvas functional checks passed."
+                canvasBlank && postSigs.isEmpty() -> "Canvas element did not draw any visible pixels (blank canvas)."
                 improved -> "Partially improved: errors reduced from ${preSigs.size} to ${postSigs.size}."
                 else -> "No improvement: ${postSigs.size} error(s) remain."
             }
@@ -485,9 +487,9 @@ class StudioRepairOrchestrator(
                 }
 
                 lastRoundFeedback = buildString {
-                    appendLine(roundFeedback.toString().trim().take(900))
+                    appendLine(roundFeedback.toString().trim().take(1_600))
                     if (genResult.abortedReason != null) {
-                        appendLine("NOTE: Previous stream hit guard (${genResult.abortedReason}). Keep patch concise using `patch_file`.")
+                        appendLine("NOTE: Previous stream hit guard (${genResult.abortedReason}). Keep patch concise using SEARCH/REPLACE or `patch_file`.")
                     }
                 }.trim()
             }
@@ -607,21 +609,26 @@ class StudioRepairOrchestrator(
         appendLine("You are PocketPal Coding & Debugging Agent running locally on Android.")
         appendLine("Target Platform: $targetPlatformLabel. Zero external URLs, CDNs, or missing external assets.")
         appendLine()
-        appendLine("STRUCTURED TOOL CALLING PROTOCOL:")
-        appendLine("Respond with a ```tool_call``` JSON block (single object or JSON array) using ONLY these tools:")
-        appendLine("1. {\"tool\":\"list_files\"}")
-        appendLine("2. {\"tool\":\"read_file\",\"args\":{\"name\":\"game.js\",\"startLine\":1,\"endLine\":120}}")
-        appendLine("3. {\"tool\":\"search_files\",\"args\":{\"query\":\"getElementById\"}}")
-        appendLine("4. {\"tool\":\"patch_file\",\"args\":{\"name\":\"game.js\",\"search\":\"exact lines\",\"replace\":\"fixed lines\"}}  <-- PREFERRED: targeted minimal patch!")
-        appendLine("5. {\"tool\":\"replace_lines\",\"args\":{\"name\":\"game.js\",\"startLine\":10,\"endLine\":14,\"newContent\":\"fixed code\"}}")
-        appendLine("6. {\"tool\":\"write_file\",\"args\":{\"name\":\"style.css\",\"content\":\"full css\"}}  <-- Only for new files or complete rewrites; NEVER put JS in .html or HTML in .js!")
-        appendLine("7. {\"tool\":\"validate_project\"}")
-        appendLine("8. {\"tool\":\"run_preview_test\"}")
-        appendLine("9. {\"tool\":\"finish\",\"args\":{\"summary\":\"what changed\",\"claimedFixed\":true}}")
+        appendLine("PREFERRED TARGETED PATCH FORMAT (JSON-free, zero quote-escaping bugs):")
+        appendLine("FILE: game.js")
+        appendLine("<<<<<<< SEARCH")
+        appendLine("exact existing lines")
+        appendLine("=======")
+        appendLine("fixed replacement lines")
+        appendLine(">>>>>>> REPLACE")
+        appendLine()
+        appendLine("OR emit ```tool_call``` JSON (single object or array) using:")
+        appendLine("- {\"tool\":\"read_file\",\"args\":{\"name\":\"game.js\",\"startLine\":1,\"endLine\":120}}")
+        appendLine("- {\"tool\":\"search_files\",\"args\":{\"query\":\"getElementById\"}}")
+        appendLine("- {\"tool\":\"patch_file\",\"args\":{\"name\":\"game.js\",\"search\":\"exact lines\",\"replace\":\"fixed lines\"}}")
+        appendLine("- {\"tool\":\"replace_lines\",\"args\":{\"name\":\"game.js\",\"startLine\":10,\"endLine\":14,\"newContent\":\"fixed code\"}}")
+        appendLine("- {\"tool\":\"write_file\",\"args\":{\"name\":\"style.css\",\"content\":\"full css\"}}  (only for new files; never mix HTML/CSS/JS across file extensions)")
+        appendLine("- {\"tool\":\"run_preview_test\"}")
+        appendLine("- {\"tool\":\"finish\",\"args\":{\"summary\":\"what changed\",\"claimedFixed\":true}}")
         appendLine()
         appendLine("STRICT RULES:")
-        appendLine("- Prefer `patch_file` or `replace_lines` over rewriting entire files.")
-        appendLine("- Never invent fixed status; Studio verifies static syntax + live WebView Preview + functional tests automatically.")
+        appendLine("- Always patch ONLY the broken lines via SEARCH/REPLACE or `patch_file`/`replace_lines` instead of rewriting whole files.")
+        appendLine("- Never claim fixed without patching; Studio verifies static syntax + live WebView Preview + canvas pixel paint automatically.")
         if (memoryBlock.isNotBlank()) {
             appendLine()
             appendLine(memoryBlock)
@@ -647,7 +654,7 @@ class StudioRepairOrchestrator(
             history = history,
             maxBudgetChars = maxBudgetChars
         )
-        return "TASK: $task\n\n$context\n\nInspect the lines and errors above, then emit targeted ```tool_call``` JSON (`patch_file`, `replace_lines`, or `read_file`) to fix cleanly."
+        return "TASK: $task\n\n$context\n\nInspect the lines and errors above, then emit a targeted FILE: + <<<<<<< SEARCH / ======= / >>>>>>> REPLACE patch (or ```tool_call``` JSON) to fix cleanly."
     }
 
     private fun buildIterationPrompt(
@@ -669,7 +676,7 @@ class StudioRepairOrchestrator(
             validationReport = validationReport,
             history = null,
             maxBudgetChars = maxBudgetChars,
-            maxTokenBudget = 1_550
+            maxTokenBudget = 1_250
         )
         return buildString {
             appendLine("TASK (Retry $iteration): $task")
@@ -681,14 +688,14 @@ class StudioRepairOrchestrator(
             appendLine()
             appendLine(context)
             appendLine()
-            appendLine("Emit targeted ```tool_call``` JSON (`patch_file` or `replace_lines`) to resolve any remaining errors.")
+            appendLine("Emit a targeted FILE: + <<<<<<< SEARCH / ======= / >>>>>>> REPLACE patch (or ```tool_call``` JSON) to resolve any remaining errors.")
         }.trim()
     }
 
     /**
-     * Generates a complete playable HTML5 (or Anbernic) game in cleanly separated files without
-     * dumping unrelated current project files into context, then validates & auto-repairs it via
-     * live Preview verification.
+     * Generates a complete, high-craft HTML5 web page/app, playable HTML5 game, or Anbernic RG35XXSP
+     * application in cleanly separated files, replaces starter files atomically, validates static syntax,
+     * and auto-repairs any runtime or rendering issues via live Preview verification.
      */
     suspend fun runCreateAndVerifyGame(
         project: CodingProjectEntity,
@@ -701,89 +708,142 @@ class StudioRepairOrchestrator(
         onProgress: (RepairProgressUpdate) -> Unit
     ): AutonomousRepairReport {
         val isNativeAnbernic = targetPlatformLabel.contains("Native", ignoreCase = true)
+        val isRg35xxspHtml = !isNativeAnbernic && targetPlatformLabel.contains("RG35XXSP", ignoreCase = true)
+        val isWebPage = !isNativeAnbernic && !isRg35xxspHtml && (
+            targetPlatformLabel.contains("Web Page", ignoreCase = true) ||
+                targetPlatformLabel.contains("Web App", ignoreCase = true)
+            )
+
         val systemPrompt = buildString {
-            appendLine("You are PocketPal HTML5 Game Builder running locally on Android.")
-            appendLine("Target Platform: $targetPlatformLabel.")
-            appendLine("Create a COMPLETE, REAL, PLAYABLE game — zero placeholders, zero TODOs, zero external URLs or images.")
-            if (isNativeAnbernic) {
-                appendLine("Emit complete `launch.sh` (#!/bin/sh) and `main.py` (Pygame 640x480 with procedural graphics + joystick/keyboard) fenced code blocks or `write_file` tool calls.")
-            } else {
-                appendLine("Emit 3 concise, complete files (`index.html`, `style.css`, `game.js`) via ```html / ```css / ```javascript code blocks or ```tool_call``` `write_file` JSON:")
-                appendLine("- `index.html`: <= 25 lines linking `style.css`, `<canvas id=\"game\">`, HUD (`#score`), touch/restart button if needed, and `<script src=\"game.js\"></script>`.")
-                appendLine("- `style.css`: <= 35 lines responsive layout (`body { margin:0; overflow:hidden; touch-action:none; }`, visible full-viewport canvas).")
-                appendLine("- `game.js`: <= 140 lines clean ES5/ES6 with procedural Canvas 2D visuals, player input (touch/pointer + keyboard), obstacle/collectible logic, collision, score, game-over/restart, and `requestAnimationFrame` loop.")
+            when {
+                isNativeAnbernic -> {
+                    appendLine("You are PocketPal Senior Anbernic RG35XXSP Linux/Pygame Developer.")
+                    appendLine("Target Hardware: Anbernic RG35XXSP (Allwinner H700 ARM64, 1GB RAM, 640x480 4:3 IPS, D-Pad + ABXY + L/R + Start/Select, muOS/Knulli/Stock OS).")
+                    appendLine("Deliver a COMPLETE, standalone native app using two cleanly fenced files (`launch.sh` and `main.py`):")
+                    appendLine("- `launch.sh` (```sh): `#!/bin/sh` Unix LF script changing into app dir, launching `python3 main.py`, and writing errors to `log.txt`.")
+                    appendLine("- `main.py` (```python): Complete Pygame 640x480 app with procedural graphics/fonts (zero external images/audio files), 60fps clock, `pygame.joystick` D-pad/ABXY + keyboard bindings, clear title/active/reset states, and Start+Select or Escape clean exit.")
+                }
+                isRg35xxspHtml -> {
+                    appendLine("You are PocketPal Senior Anbernic RG35XXSP HTML5 Developer.")
+                    appendLine("Target: Self-contained 640x480 (4:3) procedural HTML5 game/app running 100% offline with zero external URLs or images.")
+                    appendLine("Output 3 complete files labeled clearly before their code fences: `index.html`, `style.css`, and `game.js`.")
+                    appendLine("- `index.html`: links `style.css`, renders crisp `<canvas id=\"game\" width=\"640\" height=\"480\">` + compact HUD + clickable on-screen D-pad/ABXY controls (`data-key=\"ArrowUp|ArrowDown|ArrowLeft|ArrowRight|KeyZ|KeyX|KeyA|KeyS|Enter|Shift\"`), and loads `<script src=\"game.js\"></script>` at bottom of `<body>`.")
+                    appendLine("- `style.css`: clean dark handheld bezel, `image-rendering: pixelated`, `aspect-ratio: 4/3`, responsive viewport fit, `touch-action: none`.")
+                    appendLine("- `game.js`: complete gameplay with delta-time `dt` (`Math.min(0.05, ...)`), procedural pixel-art sprites/tiles, WebAudio synthesized SFX, `ArrowKeys` + `Z/X/A/S` + `Enter/Shift` + `navigator.getGamepads()` polling + touch buttons, title/play/game-over states, and instant restart.")
+                }
+                isWebPage -> {
+                    appendLine("You are PocketPal Senior Frontend Web Engineer running locally on Android.")
+                    appendLine("Target: Responsive, polished, self-contained HTML5 + CSS3 + Vanilla JS Web Page or App working 100% offline (ZERO external URLs, Google Fonts, CDNs, or remote images).")
+                    appendLine("Output 3 cleanly separated files labeled before their fenced code blocks: `index.html`, `style.css`, and `app.js`.")
+                    appendLine("- `index.html`: semantic HTML5 (`<header>`, `<main>`, `<section>`, `<button>`), proper `<meta name=\"viewport\">`, links `style.css`, crisp inline `<svg>` visuals/icons where helpful, and `<script src=\"app.js\"></script>` before `</body>`.")
+                    appendLine("- `style.css`: cohesive modern design system with `:root` CSS variables, CSS Grid/Flexbox responsive layout (works cleanly on portrait phone & wide tablet), accessible >=44px tap targets, smooth transitions, clear visual hierarchy.")
+                    appendLine("- `app.js`: clean event-driven Vanilla JS with null-checked DOM selectors matching `index.html`, rich interactive functionality (no `// TODO` stubs or placeholder alert buttons), and `localStorage` persistence where appropriate.")
+                }
+                else -> {
+                    appendLine("You are PocketPal Senior HTML5 Canvas Game Engineer running locally on Android.")
+                    appendLine("Target: Self-contained, genuinely fun, polished mobile+desktop HTML5 game running 100% offline (ZERO external URLs, CDNs, or external images/audio).")
+                    appendLine("Output 3 cleanly separated files labeled before their fenced code blocks: `index.html`, `style.css`, and `game.js`.")
+                    appendLine("- `index.html`: `<meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no\">`, links `style.css`, `<canvas id=\"game\">`, crisp HUD overlay (`#score`, `#status`), accessible Start/Restart button, and `<script src=\"game.js\"></script>`.")
+                    appendLine("- `style.css`: full-viewport responsive layout (`margin:0; overflow:hidden; touch-action:none`), non-zero styled `#game` canvas, modern HUD badges & touch controls.")
+                    appendLine("- `game.js`: complete game architecture with `ResizeObserver`/resize DPR canvas sizing, clamped delta-time `requestAnimationFrame` (`dt = Math.min(0.05, ...)`), rich procedural Canvas 2D art/particles/maps, `TITLE` -> `PLAYING` -> `GAME_OVER` state machine, WebAudio SFX unlocked on first gesture, smooth pointer/touch + keyboard controls, and verified matching DOM IDs.")
+                }
             }
+            appendLine("CRITICAL QUALITY RULES: Complete every function (no `// TODO`, `...`, or ellipsis truncation), balance every brace/paren/quote, and NEVER mix HTML, CSS, and JS in the wrong file.")
             if (extraMemoryBlock.isNotBlank()) {
                 appendLine()
                 appendLine(extraMemoryBlock.take(500))
             }
         }
 
-        val initialGenPrompt = "Build this complete playable game now: $gameIdeaPrompt\nMake sure every bracket, parenthesis, quote, and DOM element ID matches cleanly."
-        onProgress(RepairProgressUpdate(1, 3, "Generating complete game code with Coding Preset..."))
+        val kindLabel = when {
+            isNativeAnbernic -> "native RG35XXSP app"
+            isWebPage -> "responsive HTML web page / app"
+            else -> "playable HTML5 game"
+        }
+        val initialGenPrompt = "Build this complete $kindLabel now: $gameIdeaPrompt\n" +
+            "Label each file header (`index.html:`, `style.css:`, `${if (isWebPage) "app.js" else if (isNativeAnbernic) "main.py" else "game.js"}:`) directly above its fenced code block. Verify all DOM IDs, brackets, parentheses, and quotes match."
 
-        val genResult = inferenceClient.generate(
-            systemInstruction = systemPrompt,
-            historyTurns = emptyList(),
-            userPrompt = initialGenPrompt,
-            useCodingPreset = useCodingPreset,
-            onChunk = { partial ->
-                onProgress(
-                    RepairProgressUpdate(
-                        iteration = 1,
-                        maxIterations = 3,
-                        phaseLabel = "Writing HTML/CSS/JS game files...",
-                        streamingText = partial
+        var rawText = ""
+        val generatedFiles = linkedMapOf<String, String>()
+
+        for (genAttempt in 1..2) {
+            val promptForAttempt = if (genAttempt == 1) {
+                initialGenPrompt
+            } else {
+                "$initialGenPrompt\n\nIMPORTANT: Your previous reply had no extractable code blocks. Emit ONLY the complete fenced files now (each labeled with its filename right above ```)."
+            }
+            onProgress(
+                RepairProgressUpdate(
+                    iteration = 1,
+                    maxIterations = 3,
+                    phaseLabel = if (genAttempt == 1) "Generating $kindLabel with Coding Preset..." else "Retrying code bundle extraction..."
+                )
+            )
+
+            val genResult = inferenceClient.generate(
+                systemInstruction = systemPrompt,
+                historyTurns = emptyList(),
+                userPrompt = promptForAttempt,
+                useCodingPreset = useCodingPreset,
+                onChunk = { partial ->
+                    onProgress(
+                        RepairProgressUpdate(
+                            iteration = 1,
+                            maxIterations = 3,
+                            phaseLabel = "Writing project files...",
+                            streamingText = partial
+                        )
                     )
+                }
+            )
+
+            if (genResult.cancelled) {
+                throw CancellationException("Cancelled by user")
+            }
+            if (genResult.error != null && genResult.text.isBlank()) {
+                val emptyVal = ValidationReport(emptyList())
+                return AutonomousRepairReport(
+                    outcomeStatus = RepairOutcomeStatus.BLOCKED_OR_FAILED,
+                    checkpointId = "",
+                    iterationsRun = 1,
+                    toolsExecuted = listOf("generate(err)"),
+                    modifiedFiles = emptySet(),
+                    preErrorCount = 0,
+                    postErrorCount = 0,
+                    validationReport = emptyVal,
+                    verificationResult = null,
+                    finalModelOutput = genResult.error,
+                    summary = "Generation failed: ${genResult.error}",
+                    rolledBack = false
                 )
             }
-        )
 
-        if (genResult.cancelled) {
-            throw CancellationException("Cancelled by user")
-        }
-        if (genResult.error != null && genResult.text.isBlank()) {
-            val emptyVal = ValidationReport(emptyList())
-            return AutonomousRepairReport(
-                outcomeStatus = RepairOutcomeStatus.BLOCKED_OR_FAILED,
-                checkpointId = "",
-                iterationsRun = 1,
-                toolsExecuted = listOf("generate(err)"),
-                modifiedFiles = emptySet(),
-                preErrorCount = 0,
-                postErrorCount = 0,
-                validationReport = emptyVal,
-                verificationResult = null,
-                finalModelOutput = genResult.error,
-                summary = "Game generation failed: ${genResult.error}",
-                rolledBack = false
-            )
-        }
-
-        val rawText = genResult.text
-        val parsedTools = StudioToolParser.parseToolCalls(rawText)
-        val generatedFiles = linkedMapOf<String, String>()
-        if (parsedTools.isNotEmpty()) {
-            parsedTools.forEach { call ->
-                if (call.tool == "write_file" || call.tool == "create_file") {
-                    val fName = call.args.optString("name", call.args.optString("file", "")).trim()
-                    val content = call.args.optString("content", "")
-                    if (WebCodeValidator.isValidSafeFileName(fName) && content.isNotBlank() &&
-                        WebCodeValidator.validateContentMatchesFilename(fName, content) == null
-                    ) {
-                        generatedFiles[fName] = content
+            rawText = genResult.text
+            generatedFiles.clear()
+            val parsedTools = StudioToolParser.parseToolCalls(rawText)
+            if (parsedTools.isNotEmpty()) {
+                parsedTools.forEach { call ->
+                    if (call.tool == "write_file" || call.tool == "create_file") {
+                        val fName = call.args.optString("name", call.args.optString("file", "")).trim()
+                        val content = call.args.optString("content", "")
+                        if (WebCodeValidator.isValidSafeFileName(fName) && content.isNotBlank() &&
+                            WebCodeValidator.validateContentMatchesFilename(fName, content) == null
+                        ) {
+                            generatedFiles[fName] = content
+                        }
                     }
                 }
             }
-        }
-        if (generatedFiles.isEmpty()) {
-            CodeBundleExtractor.extract(rawText)?.files?.forEach { (k, v) ->
-                if (WebCodeValidator.isValidSafeFileName(k) &&
-                    WebCodeValidator.validateContentMatchesFilename(k, v) == null
-                ) {
-                    generatedFiles[k] = v
+            if (generatedFiles.isEmpty()) {
+                CodeBundleExtractor.extract(rawText)?.files?.forEach { (k, v) ->
+                    if (WebCodeValidator.isValidSafeFileName(k) &&
+                        WebCodeValidator.validateContentMatchesFilename(k, v) == null
+                    ) {
+                        generatedFiles[k] = v
+                    }
                 }
             }
+            if (generatedFiles.isNotEmpty()) break
         }
 
         if (generatedFiles.isEmpty()) {
@@ -799,27 +859,34 @@ class StudioRepairOrchestrator(
                 validationReport = emptyVal,
                 verificationResult = null,
                 finalModelOutput = rawText,
-                summary = "AI response did not contain valid HTML/CSS/JS game files. Try a simpler prompt or use a Studio template.",
+                summary = "AI response did not contain valid project files after retry. Try a shorter or clearer prompt.",
                 rolledBack = false
             )
         }
 
-        // Write generated files directly into the project (saving checkpoint first)
-        val cp = workspace.createCheckpoint(project, "Before AI Game Build")
-        workspace.writeMultipleFiles(project, generatedFiles)
-
-        // Ensure index.html exists for web games if model only returned game.js / style.css
-        if (!isNativeAnbernic && "index.html" !in generatedFiles) {
-            val fallbackHtml = buildString {
+        // Ensure index.html exists for web builds if the model only emitted CSS/JS
+        val finalFiles = generatedFiles.toMutableMap()
+        if (!isNativeAnbernic && "index.html" !in finalFiles) {
+            val scriptName = listOf("app.js", "game.js").firstOrNull { it in finalFiles }
+                ?: finalFiles.keys.firstOrNull { it.endsWith(".js", ignoreCase = true) }
+            finalFiles["index.html"] = buildString {
                 appendLine("<!DOCTYPE html>")
                 appendLine("<html lang=\"en\"><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no\"><title>${project.name}</title>")
-                if ("style.css" in generatedFiles) appendLine("<link rel=\"stylesheet\" href=\"style.css\">")
-                appendLine("</head><body><canvas id=\"game\"></canvas>")
-                if ("game.js" in generatedFiles) appendLine("<script src=\"game.js\"></script>")
+                if ("style.css" in finalFiles) appendLine("<link rel=\"stylesheet\" href=\"style.css\">")
+                appendLine("</head><body>")
+                if (isWebPage) {
+                    appendLine("<main id=\"app\"></main>")
+                } else {
+                    appendLine("<canvas id=\"game\"></canvas>")
+                }
+                if (scriptName != null) appendLine("<script src=\"$scriptName\"></script>")
                 appendLine("</body></html>")
             }
-            workspace.writeFile(project, "index.html", fallbackHtml)
         }
+
+        // Replace starter template files cleanly so orphaned starter files never linger on disk
+        val cp = workspace.createCheckpoint(project, "Before AI Build")
+        workspace.replaceAllProjectFiles(project, finalFiles)
 
         val allAfterWrite = workspace.readAllProjectFiles(project)
         val staticReport = WebCodeValidator.validateProjectFiles(allAfterWrite)
@@ -829,47 +896,49 @@ class StudioRepairOrchestrator(
                 outcomeStatus = if (staticReport.isValid) RepairOutcomeStatus.APPLIED_UNVERIFIED else RepairOutcomeStatus.BLOCKED_OR_FAILED,
                 checkpointId = cp.id,
                 iterationsRun = 1,
-                toolsExecuted = listOf("create_native_game"),
-                modifiedFiles = generatedFiles.keys,
+                toolsExecuted = listOf("create_native_app"),
+                modifiedFiles = finalFiles.keys,
                 preErrorCount = staticReport.errors.size,
                 postErrorCount = staticReport.errors.size,
                 validationReport = staticReport,
                 verificationResult = null,
                 finalModelOutput = rawText,
-                summary = if (staticReport.isValid) "Built native RG35XXSP game bundle (${generatedFiles.keys.joinToString(", ")})." else staticReport.summaryText(),
+                summary = if (staticReport.isValid) "Built native RG35XXSP bundle (${finalFiles.keys.joinToString(", ")})." else staticReport.summaryText(),
                 rolledBack = false
             )
         }
 
         var runtimeVerify: PreviewVerificationResult? = null
         if (staticReport.isValid) {
-            onProgress(RepairProgressUpdate(1, 3, "Running live Preview smoke test on new game...", streamingText = rawText))
+            onProgress(RepairProgressUpdate(1, 3, "Running live Preview smoke test...", streamingText = rawText))
             val bundle = workspace.buildPreviewHtmlWithSourceMap(project, injectDebugBridge = true)
             runtimeVerify = previewVerifier(project, bundle)
-            if (runtimeVerify.passed && runtimeVerify.runtimeErrors.none { it.severity == ConsoleSeverity.ERROR }) {
+            val canvasOk = runtimeVerify.canvasCount == 0 || runtimeVerify.canvasPainted
+            if (runtimeVerify.passed && canvasOk && runtimeVerify.runtimeErrors.none { it.severity == ConsoleSeverity.ERROR }) {
                 return AutonomousRepairReport(
                     outcomeStatus = RepairOutcomeStatus.VERIFIED_FIXED,
                     checkpointId = cp.id,
                     iterationsRun = 1,
-                    toolsExecuted = listOf("create_game", "preview_smoke_test(ok)"),
-                    modifiedFiles = generatedFiles.keys,
+                    toolsExecuted = listOf("create_project", "preview_smoke_test(ok)"),
+                    modifiedFiles = finalFiles.keys,
                     preErrorCount = 0,
                     postErrorCount = 0,
                     validationReport = staticReport,
                     verificationResult = runtimeVerify,
                     finalModelOutput = rawText,
-                    summary = "Built & verified playable HTML5 game (${generatedFiles.keys.joinToString(", ")}) with 0 errors!",
+                    summary = "Built & verified ${if (isWebPage) "web app" else "HTML5 game"} (${finalFiles.keys.joinToString(", ")}) with 0 errors!",
                     rolledBack = false
                 )
             }
         }
 
-        // Static or runtime errors detected on newly generated game -> auto-repair cleanly!
+        // Static or runtime errors detected on newly generated project -> auto-repair cleanly!
         val baselineErrs = runtimeVerify?.runtimeErrors.orEmpty()
+        val entryScript = listOf("app.js", "game.js").firstOrNull { it in allAfterWrite } ?: "index.html"
         return runAutonomousTask(
             project = project,
-            task = "Fix all syntax and runtime errors in this newly generated game so it runs cleanly in Preview.",
-            activeFileName = if ("game.js" in allAfterWrite) "game.js" else "index.html",
+            task = "Fix all syntax, DOM, or rendering errors in this newly generated project so it runs cleanly in Preview.",
+            activeFileName = entryScript,
             targetPlatformLabel = targetPlatformLabel,
             extraMemoryBlock = "",
             baselineRuntimeErrors = baselineErrs,
