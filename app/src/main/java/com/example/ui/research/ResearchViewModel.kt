@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -33,7 +34,7 @@ data class ResearchUiState(
 class ResearchViewModel(private val app: PocketPalApplication) : ViewModel() {
 
     private val settingsFlow = app.settingsStore.settingsFlow
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppSettings())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
 
     private val _uiState = MutableStateFlow(ResearchUiState())
     val uiState: StateFlow<ResearchUiState> = _uiState.asStateFlow()
@@ -50,7 +51,7 @@ class ResearchViewModel(private val app: PocketPalApplication) : ViewModel() {
 
         activeJob?.cancel()
         activeJob = viewModelScope.launch {
-            val settings = settingsFlow.value
+            val settings = app.settingsStore.settingsFlow.first()
             _uiState.update {
                 it.copy(
                     isSearching = true,

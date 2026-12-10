@@ -7,12 +7,15 @@ import com.example.PocketPalApplication
 import com.example.ai.EnginePhase
 import com.example.data.db.CodingProjectEntity
 import com.example.data.prefs.AppSettings
+import com.example.studio.CodeBundleExtractor
+import com.example.studio.ExtractedCodeBundle
 import com.example.studio.ProjectFileItem
 import com.example.studio.ProjectTemplate
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -44,6 +47,7 @@ data class StudioUiState(
     val aiPrompt: String = "",
     val aiReply: String = "",
     val aiExtractedCode: String? = null,
+    val aiExtractedBundle: ExtractedCodeBundle? = null,
     val isAiGenerating: Boolean = false,
     val statusMessage: String? = null
 )
@@ -52,7 +56,7 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
 
     private val workspace = app.projectWorkspaceManager
     private val settingsFlow = app.settingsStore.settingsFlow
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppSettings())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
 
     val projects: StateFlow<List<CodingProjectEntity>> = workspace.projectsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -271,13 +275,47 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
         }
     }
 
+    fun createAndRunProjectFromBundle(name: String, bundle: ExtractedCodeBundle) {
+        viewModelScope.launch {
+            if (bundle.isWebProject) {
+                val created = workspace.createProjectFromFiles(
+                    name = name,
+                    description = "Built from PocketPal AI response",
+                    files = bundle.files
+                )
+                val files = workspace.listProjectFiles(created)
+                val entry = files.firstOrNull { it.name == "game.js" }?.name ?: files.firstOrNull()?.name ?: "index.html"
+                val text = workspace.readFile(created, entry)
+                val html = workspace.buildPreviewHtml(created)
+                _uiState.update {
+                    it.copy(
+                        selectedProject = created,
+                        files = files,
+                        activeFileName = entry,
+                        editorText = text,
+                        previousEditorText = null,
+                        hasUnsavedChanges = false,
+                        previewHtml = html,
+                        previewNonce = it.previewNonce + 1,
+                        debugLogs = emptyList(),
+                        activePane = StudioPane.PREVIEW,
+                        statusMessage = "Created '${created.name}' (${bundle.files.keys.joinToString(", ")}) and launched Preview!"
+                    )
+                }
+            } else {
+                val firstCode = bundle.files.values.firstOrNull() ?: return@launch
+                receiveExternalCodeSnippet(firstCode)
+            }
+        }
+    }
+
     fun askAiCodingAssistant(customTask: String? = null) {
         val project = _uiState.value.selectedProject ?: return
         val task = (customTask ?: _uiState.value.aiPrompt).trim()
         if (task.isEmpty() || _uiState.value.isAiGenerating) return
 
         viewModelScope.launch {
-            val settings = settingsFlow.value
+            val settings = app.settingsStore.settingsFlow.first()
             if (app.inferenceEngine.metrics.value.phase != EnginePhase.READY) {
                 val path = app.modelManager.resolveModelPath(settings.activeModelId, settings.customModelPath)
                 if (path != null) {
@@ -308,27 +346,47 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
             )
 
             val systemPrompt = buildString {
-                appendLine("You are PocketPal Coding & HTML5 Game Studio Assistant.")
-                appendLine("Be practical, clear, and accurate for a young game developer on Android.")
-                appendLine("When returning updated file code, put the complete updated file inside one markdown ``` code block.")
+                appendLine("You are PocketPal Coding & HTML5 Game Studio Assistant running locally on Android.")
+                appendLine("NEVER say you cannot build or test a game. Output complete, syntax-error-free, touch-friendly HTML/CSS/JS code using `touch-action: none` and `pointerdown`/`pointermove`/`pointerup` events.")
+                appendLine("Label each updated file clearly before its ``` code block (e.g., index.html, style.css, game.js) so the user can apply all files in one tap.")
                 if (retrieved.formattedBlock.isNotBlank()) {
                     appendLine()
                     appendLine(retrieved.formattedBlock)
                 }
             }
 
-            val currentFileSnippet = _uiState.value.editorText.take(3600)
+            // Include all core files so AI can see HTML/CSS/JS together
+            val fileSummaries = buildString {
+                for (f in _uiState.value.files.take(4)) {
+                    val content = if (f.name == _uiState.value.activeFileName) {
+                        _uiState.value.editorText
+                    } else {
+                        workspace.readFile(project, f.name)
+                    }
+                    appendLine("--- ${f.name} ---")
+                    appendLine("```")
+                    appendLine(content.take(2200))
+                    appendLine("```")
+                }
+            }
+
             val fullPrompt = buildString {
                 appendLine("Project: ${project.name} | Active file: ${_uiState.value.activeFileName}")
                 appendLine("Task: $task")
                 if (errorsText.isNotBlank()) {
                     appendLine("\nRecent WebView Console Errors/Warnings:\n$errorsText")
                 }
-                appendLine("\nCurrent file contents:\n```\n$currentFileSnippet\n```")
+                appendLine("\nProject Files:\n$fileSummaries")
             }
 
             _uiState.update {
-                it.copy(isAiGenerating = true, aiReply = "", aiExtractedCode = null, activePane = StudioPane.AI_DEBUG)
+                it.copy(
+                    isAiGenerating = true,
+                    aiReply = "",
+                    aiExtractedCode = null,
+                    aiExtractedBundle = null,
+                    activePane = StudioPane.AI_DEBUG
+                )
             }
 
             val result = app.inferenceEngine.generateStreaming(
@@ -342,20 +400,54 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
             )
 
             val finalText = result.text.ifBlank { result.error ?: "(Stopped)" }
-            val codeMatch = Regex("```[a-zA-Z0-9_-]*\\n?([\\s\\S]*?)```").find(finalText)
-            val extracted = codeMatch?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
+            val bundle = CodeBundleExtractor.extract(finalText)
+            val singleCode = bundle?.files?.get(_uiState.value.activeFileName)
+                ?: bundle?.files?.values?.firstOrNull()
 
             _uiState.update {
                 it.copy(
                     isAiGenerating = false,
                     aiReply = finalText,
-                    aiExtractedCode = extracted
+                    aiExtractedCode = singleCode,
+                    aiExtractedBundle = bundle
                 )
             }
         }
     }
 
     fun applyAiExtractedCode() {
+        val project = _uiState.value.selectedProject ?: return
+        val bundle = _uiState.value.aiExtractedBundle
+        if (bundle != null && bundle.files.size > 1) {
+            viewModelScope.launch {
+                val activeBackup = _uiState.value.editorText
+                workspace.writeMultipleFiles(project, bundle.files)
+                val files = workspace.listProjectFiles(project)
+                val activeName = if (_uiState.value.activeFileName in bundle.files) {
+                    _uiState.value.activeFileName
+                } else {
+                    bundle.files.keys.first()
+                }
+                val newText = workspace.readFile(project, activeName)
+                val html = workspace.buildPreviewHtml(project)
+                _uiState.update {
+                    it.copy(
+                        files = files,
+                        activeFileName = activeName,
+                        previousEditorText = activeBackup,
+                        editorText = newText,
+                        hasUnsavedChanges = false,
+                        previewHtml = html,
+                        previewNonce = it.previewNonce + 1,
+                        debugLogs = emptyList(),
+                        activePane = StudioPane.PREVIEW,
+                        statusMessage = "Updated ${bundle.files.keys.joinToString(", ")} and launched Preview!"
+                    )
+                }
+            }
+            return
+        }
+
         val code = _uiState.value.aiExtractedCode ?: return
         _uiState.update {
             it.copy(

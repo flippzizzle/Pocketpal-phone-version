@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -47,7 +48,7 @@ class MemoryAndTrainingViewModel(private val app: PocketPalApplication) : ViewMo
     private val repo = app.memoryRepository
     private val trainingDao = app.database.trainingDao()
     private val settingsFlow = app.settingsStore.settingsFlow
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppSettings())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
 
     private val _uiState = MutableStateFlow(MemoryUiState())
     val uiState: StateFlow<MemoryUiState> = _uiState.asStateFlow()
@@ -228,7 +229,7 @@ class MemoryAndTrainingViewModel(private val app: PocketPalApplication) : ViewMo
     fun runKnowledgeQuiz(lesson: LessonEntity) {
         if (lesson.question.isBlank() || _uiState.value.quizRunningId != null) return
         viewModelScope.launch {
-            val settings = settingsFlow.value
+            val settings = app.settingsStore.settingsFlow.first()
             if (app.inferenceEngine.metrics.value.phase != EnginePhase.READY) {
                 val path = app.modelManager.resolveModelPath(settings.activeModelId, settings.customModelPath)
                 if (path != null) {

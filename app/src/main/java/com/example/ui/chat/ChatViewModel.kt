@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
@@ -45,7 +46,7 @@ class ChatViewModel(private val app: PocketPalApplication) : ViewModel() {
 
     private val chatDao = app.database.chatDao()
     private val settingsFlow: StateFlow<AppSettings> = app.settingsStore.settingsFlow
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppSettings())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
 
     private val _uiState = MutableStateFlow(ChatUiState())
     val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
@@ -183,7 +184,7 @@ class ChatViewModel(private val app: PocketPalApplication) : ViewModel() {
 
     fun loadConfiguredModelIfNeeded() {
         viewModelScope.launch {
-            val settings = settingsFlow.value
+            val settings = app.settingsStore.settingsFlow.first()
             val path = app.modelManager.resolveModelPath(settings.activeModelId, settings.customModelPath)
             if (path == null) {
                 _uiState.update {
@@ -202,9 +203,9 @@ class ChatViewModel(private val app: PocketPalApplication) : ViewModel() {
         if (text.isEmpty() || _uiState.value.isGenerating) return
 
         val convId = _uiState.value.activeConversationId ?: return
-        val settings = settingsFlow.value
 
         activeGenerationJob = viewModelScope.launch {
+            val settings = app.settingsStore.settingsFlow.first()
             // Auto-title conversation from first message
             val existingMsgs = chatDao.getMessagesOnce(convId)
             if (existingMsgs.isEmpty()) {
@@ -289,7 +290,8 @@ class ChatViewModel(private val app: PocketPalApplication) : ViewModel() {
             val usedMemoryIds = retrieved.selectedMemories.map { it.entry.id }
 
             // 5. Optional Web Research (strictly respecting Offline Only / Ask First / Automatic)
-            val wantsWeb = _uiState.value.webLookupForNextMessage ||
+            val hadWebToggle = _uiState.value.webLookupForNextMessage
+            val wantsWeb = hadWebToggle ||
                 (settings.internetMode == InternetMode.AUTOMATIC && app.webResearchService.shouldSuggestSearch(text))
             _uiState.update { it.copy(webLookupForNextMessage = false, pendingWebPermissionPrompt = null) }
 
@@ -299,7 +301,7 @@ class ChatViewModel(private val app: PocketPalApplication) : ViewModel() {
                 when (val webRes = app.webResearchService.search(
                     rawQuery = text,
                     internetMode = settings.internetMode,
-                    explicitPermissionGranted = grantWebPermissionOnce || _uiState.value.webLookupForNextMessage
+                    explicitPermissionGranted = grantWebPermissionOnce || hadWebToggle
                 )) {
                     is WebResearchResult.Success -> {
                         citations = webRes.citations
@@ -410,7 +412,7 @@ class ChatViewModel(private val app: PocketPalApplication) : ViewModel() {
         viewModelScope.launch {
             chatDao.deleteMessagesAfter(lastUser.conversationId, lastUser.id)
             // Re-run generation without duplicating user message
-            val settings = settingsFlow.value
+            val settings = app.settingsStore.settingsFlow.first()
             val convId = lastUser.conversationId
             val priorHistory = chatDao.getMessagesOnce(convId).dropLast(1).takeLast(8).map { it.role to it.content }
             val retrieved = app.memoryRetriever.retrieveForQuery(lastUser.content)
@@ -470,6 +472,13 @@ class ChatViewModel(private val app: PocketPalApplication) : ViewModel() {
         return buildString {
             appendLine("Name: ${settings.companionName}")
             appendLine(settings.personality.systemDirective)
+            val netLine = when (settings.internetMode) {
+                InternetMode.OFFLINE_ONLY -> "Internet Access Status: OFFLINE_ONLY (no external web requests allowed unless user switches to Ask First or Automatic in Settings)."
+                InternetMode.ASK_FIRST -> "Internet Access Status: ASK_FIRST (Wikimedia & Open-Meteo lookups are enabled when the user grants permission or toggles Web)."
+                InternetMode.AUTOMATIC -> "Internet Access Status: AUTOMATIC (Wikimedia & Open-Meteo lookups are enabled automatically; any retrieved results appear below in [EXTERNAL WEB REFERENCE]). Never say internet is in Offline Only mode."
+            }
+            appendLine(netLine)
+            appendLine("INTEGRATED STUDIO CAPABILITY: This app has a built-in HTML5/CSS/JS Studio with Live Preview and a JavaScript Debugger right on the user's phone. NEVER say you cannot write, create, or test a game or app, and NEVER tell the user to save files on a desktop computer. When asked to build a game or web app, output complete, syntax-error-free, touch-friendly `index.html`, `style.css`, and `game.js` code blocks (labeled cleanly with filenames) using `touch-action: none` and `pointerdown`/`pointermove`/`pointerup` events, and let the user know they can tap 'Build & Play in Studio' below the message to run it immediately.")
             appendLine("CRITICAL HONESTY RULE: Only state facts you know or that appear in [PERMANENT MEMORY CONTEXT] or [EXTERNAL WEB REFERENCE]. If information is missing (such as an untaught fictional creature detail or unknown fact), clearly say you do not know rather than inventing an answer.")
             appendLine("Age-appropriate safeguard: Keep responses safe, constructive, and encourage trusted adult guidance for sensitive real-world topics.")
             if (memoryBlock.isNotBlank()) {

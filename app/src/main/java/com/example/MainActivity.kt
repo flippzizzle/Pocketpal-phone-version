@@ -199,8 +199,8 @@ fun PocketPalRootApp(
                             viewModel = chatViewModel,
                             settings = settings,
                             onNavigateToModels = { navigateTo(PocketPalRoute.SETTINGS) },
-                            onSendCodeToStudio = { code ->
-                                studioViewModel.receiveExternalCodeSnippet(code)
+                            onCreateProjectInStudio = { title, bundle ->
+                                studioViewModel.createAndRunProjectFromBundle(title, bundle)
                                 navigateTo(PocketPalRoute.STUDIO)
                             }
                         )

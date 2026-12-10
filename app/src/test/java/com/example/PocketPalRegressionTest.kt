@@ -11,10 +11,13 @@ import com.example.data.memory.LearningEngine
 import com.example.data.memory.MemoryRepository
 import com.example.data.memory.MemoryRetriever
 import com.example.data.prefs.InternetMode
+import com.example.data.prefs.SettingsStore
 import com.example.research.WebResearchResult
 import com.example.research.WebResearchService
+import com.example.studio.CodeBundleExtractor
 import com.example.studio.ProjectTemplate
 import com.example.studio.ProjectWorkspaceManager
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
 import org.junit.After
@@ -154,5 +157,75 @@ class PocketPalRegressionTest {
         assertTrue(previewHtml.contains("PocketPalDebug"))
         assertTrue(previewHtml.contains("Star Runner initialized"))
         workspace.deleteProject(proj)
+    }
+
+    @Test
+    fun `settings store automatic internet mode persists and enables search suggestion`() = runTest {
+        val store = SettingsStore(context)
+        store.updateInternetMode(InternetMode.AUTOMATIC)
+        val loaded = store.settingsFlow.first()
+        assertEquals(InternetMode.AUTOMATIC, loaded.internetMode)
+
+        val webService = WebResearchService(context, OkHttpClient())
+        assertTrue(webService.shouldSuggestSearch("Can you research Spinosaurus fossils?"))
+        assertTrue(webService.shouldSuggestSearch("Tell me about Jupiter moons"))
+        assertFalse(webService.shouldSuggestSearch("Build an HTML5 side-scroller game with touch controls"))
+
+        val res = webService.search("Spinosaurus", loaded.internetMode, explicitPermissionGranted = false)
+        assertFalse(res is WebResearchResult.BlockedOffline)
+        assertFalse(res is WebResearchResult.NeedsPermission)
+    }
+
+    @Test
+    fun `code bundle extractor parses multi-file html css js game into runnable studio project`() = runTest {
+        val sampleReply = """
+            ### Step 1: The HTML Skeleton (`index.html`)
+            ```html
+            <!DOCTYPE html>
+            <html><head><title>PocketPal Runner</title><link rel="stylesheet" href="style.css"></head>
+            <body><div id="game-container"><div id="player"></div></div><script src="game.js"></script></body></html>
+            ```
+            ### Step 2: Styling (`style.css`)
+            ```css
+            body { margin: 0; background: #102030; }
+            #player { width: 40px; height: 40px; }
+            ```
+            ### Step 3: Game Loop (`game.js`)
+            ```javascript
+            const player = document.getElementById('player');
+            function tick() { requestAnimationFrame(tick); }
+            console.log('Runner ready');
+            ```
+        """.trimIndent()
+
+        val bundle = CodeBundleExtractor.extract(sampleReply)
+        assertNotNull(bundle)
+        assertTrue(bundle!!.isWebProject)
+        assertEquals(setOf("index.html", "style.css", "game.js"), bundle.files.keys)
+
+        val workspace = ProjectWorkspaceManager(context, db.projectDao())
+        val project = workspace.createProjectFromFiles(
+            name = "PocketPal Runner",
+            description = "Extracted from AI reply",
+            files = bundle.files
+        )
+        val preview = workspace.buildPreviewHtml(project, injectDebugBridge = true)
+        assertTrue(preview.contains("#102030"))
+        assertTrue(preview.contains("Runner ready"))
+        assertTrue(preview.contains("PocketPalDebug"))
+        workspace.deleteProject(project)
+    }
+
+    @Test
+    fun `side scroller template creates touch-playable html css js files`() = runTest {
+        val workspace = ProjectWorkspaceManager(context, db.projectDao())
+        val project = workspace.createProject("Turbo Runner", "Side-scroller", ProjectTemplate.SIDE_SCROLLER)
+        val files = workspace.listProjectFiles(project).map { it.name }.toSet()
+        assertTrue(files.containsAll(setOf("index.html", "style.css", "game.js")))
+
+        val preview = workspace.buildPreviewHtml(project, injectDebugBridge = true)
+        assertTrue(preview.contains("pointerdown"))
+        assertTrue(preview.contains("Side-Scroller Runner ready"))
+        workspace.deleteProject(project)
     }
 }

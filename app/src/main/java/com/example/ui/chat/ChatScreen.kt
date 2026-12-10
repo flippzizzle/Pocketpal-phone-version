@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -76,6 +77,9 @@ import com.example.data.db.ConversationEntity
 import com.example.data.prefs.AppSettings
 import com.example.data.prefs.InternetMode
 import com.example.research.WebCitation
+import androidx.compose.material.icons.filled.PlayArrow
+import com.example.studio.CodeBundleExtractor
+import com.example.studio.ExtractedCodeBundle
 import com.example.ui.components.CompanionFaceBadge
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import org.json.JSONArray
@@ -86,7 +90,7 @@ fun ChatScreen(
     viewModel: ChatViewModel,
     settings: AppSettings,
     onNavigateToModels: () -> Unit,
-    onSendCodeToStudio: (String) -> Unit
+    onCreateProjectInStudio: (String, ExtractedCodeBundle) -> Unit
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val messages by viewModel.messages.collectAsStateWithLifecycle()
@@ -273,15 +277,21 @@ fun ChatScreen(
                 }
             }
 
-            items(messages, key = { it.id }) { msg ->
+            itemsIndexed(messages, key = { _, msg -> msg.id }) { idx, msg ->
                 val displayText = if (uiState.isGenerating && msg.role == "assistant" && msg == messages.lastOrNull() && uiState.streamingText.isNotEmpty()) {
                     uiState.streamingText
                 } else {
                     msg.content
                 }
+                val precedingUserPrompt = if (idx > 0 && messages[idx - 1].role == "user") {
+                    messages[idx - 1].content
+                } else {
+                    null
+                }
                 ChatMessageCard(
                     message = msg,
                     displayContent = displayText,
+                    precedingUserPrompt = precedingUserPrompt,
                     companionName = settings.companionName,
                     isLastAssistant = msg.role == "assistant" && msg == messages.lastOrNull(),
                     isGenerating = uiState.isGenerating,
@@ -290,7 +300,7 @@ fun ChatScreen(
                     onRegenerate = { viewModel.regenerateLastResponse() },
                     onDelete = { viewModel.deleteMessage(msg.id) },
                     onInspectMemories = { viewModel.inspectUsedMemories(msg.usedMemoryIdsJson) },
-                    onSendCodeToStudio = onSendCodeToStudio
+                    onCreateProjectInStudio = onCreateProjectInStudio
                 )
             }
         }
@@ -665,6 +675,7 @@ private fun EmptyChatGuide(
 private fun ChatMessageCard(
     message: ChatMessageEntity,
     displayContent: String,
+    precedingUserPrompt: String?,
     companionName: String,
     isLastAssistant: Boolean,
     isGenerating: Boolean,
@@ -673,7 +684,7 @@ private fun ChatMessageCard(
     onRegenerate: () -> Unit,
     onDelete: () -> Unit,
     onInspectMemories: () -> Unit,
-    onSendCodeToStudio: (String) -> Unit
+    onCreateProjectInStudio: (String, ExtractedCodeBundle) -> Unit
 ) {
     val isUser = message.role == "user"
     val usedMemCount = remember(message.usedMemoryIdsJson) {
@@ -681,7 +692,9 @@ private fun ChatMessageCard(
     }
     val citations = remember(message.citationsJson) { parseCitations(message.citationsJson) }
     val uriHandler = LocalUriHandler.current
-    val extractedCodeBlock = remember(displayContent) { extractFirstCodeBlock(displayContent) }
+    val extractedBundle = remember(displayContent, isGenerating) {
+        if (isGenerating && isLastAssistant) null else CodeBundleExtractor.extract(displayContent)
+    }
 
     Box(
         modifier = Modifier.fillMaxWidth(),
@@ -757,11 +770,28 @@ private fun ChatMessageCard(
                             Icon(Icons.Default.Refresh, contentDescription = "Regenerate", modifier = Modifier.size(16.dp))
                         }
                     }
-                    if (extractedCodeBlock != null) {
-                        TextButton(onClick = { onSendCodeToStudio(extractedCodeBlock) }) {
-                            Icon(Icons.Default.Code, contentDescription = null, modifier = Modifier.size(16.dp))
+                    if (extractedBundle != null) {
+                        val projectTitle = remember(extractedBundle, precedingUserPrompt) {
+                            deriveStudioProjectTitle(extractedBundle, precedingUserPrompt)
+                        }
+                        TextButton(
+                            onClick = { onCreateProjectInStudio(projectTitle, extractedBundle) },
+                            modifier = Modifier.testTag("build_in_studio_button")
+                        ) {
+                            Icon(
+                                imageVector = if (extractedBundle.isWebProject) Icons.Default.PlayArrow else Icons.Default.Code,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
                             Spacer(Modifier.width(4.dp))
-                            Text("Open in Studio", style = MaterialTheme.typography.labelMedium)
+                            Text(
+                                if (extractedBundle.isWebProject) {
+                                    "Build & Play in Studio (${extractedBundle.files.size} file${if (extractedBundle.files.size == 1) "" else "s"})"
+                                } else {
+                                    "Open in Studio"
+                                },
+                                style = MaterialTheme.typography.labelMedium
+                            )
                         }
                     }
                     IconButton(onClick = onDelete, modifier = Modifier.size(36.dp)) {
@@ -822,9 +852,15 @@ private fun splitMarkdownCodeBlocks(input: String): List<TextSegment> {
     return segments
 }
 
-private fun extractFirstCodeBlock(input: String): String? {
-    val match = Regex("```[a-zA-Z0-9_-]*\\n?([\\s\\S]*?)```").find(input)
-    return match?.groupValues?.get(1)?.trim()?.takeIf { it.length > 20 }
+private fun deriveStudioProjectTitle(bundle: ExtractedCodeBundle, prompt: String?): String {
+    val html = bundle.files["index.html"]
+    if (!html.isNullOrBlank()) {
+        val titleMatch = Regex("<title>([^<]{2,40})</title>", RegexOption.IGNORE_CASE).find(html)
+        val parsed = titleMatch?.groupValues?.get(1)?.trim()
+        if (!parsed.isNullOrBlank()) return parsed
+    }
+    val cleanPrompt = prompt?.trim()?.take(28)?.replace(Regex("[^a-zA-Z0-9 _-]"), "")?.trim()
+    return if (!cleanPrompt.isNullOrBlank()) cleanPrompt else "AI Studio Game"
 }
 
 private fun parseCitations(json: String): List<WebCitation> {

@@ -29,7 +29,7 @@ data class SettingsUiState(
 class SettingsAndModelsViewModel(private val app: PocketPalApplication) : ViewModel() {
 
     val settings: StateFlow<AppSettings> = app.settingsStore.settingsFlow
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppSettings())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
 
     val installedModels = app.modelManager.installedModels
     val downloadState = app.modelManager.downloadState

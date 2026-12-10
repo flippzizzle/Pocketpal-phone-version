@@ -710,12 +710,13 @@ private fun DebugAndAiPane(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text("AI Coding Response", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
-                        if (uiState.aiExtractedCode != null && !uiState.isAiGenerating) {
+                        if ((uiState.aiExtractedCode != null || uiState.aiExtractedBundle != null) && !uiState.isAiGenerating) {
+                            val fileCount = uiState.aiExtractedBundle?.files?.size ?: 1
                             Button(
                                 onClick = onApplyCode,
                                 modifier = Modifier.testTag("apply_ai_code_button")
                             ) {
-                                Text("Apply to ${uiState.activeFileName}")
+                                Text(if (fileCount > 1) "Apply All ($fileCount) & Play" else "Apply to ${uiState.activeFileName}")
                             }
                         }
                     }

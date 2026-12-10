@@ -32,10 +32,19 @@ class WebResearchService(
     private val httpClient: OkHttpClient
 ) {
     private val weatherKeywords = listOf("weather", "temperature", "forecast", "rain", "snow", "wind", "humid", "celsius", "fahrenheit")
-    private val currentInfoKeywords = listOf("latest", "current", "news", "today", "who won", "2025", "2026", "weather", "forecast", "search", "look up", "wikipedia")
+    private val currentInfoKeywords = listOf(
+        "latest", "current", "news", "today", "who won", "2025", "2026",
+        "weather", "forecast", "search", "look up", "research", "wikipedia", "wiki",
+        "online", "internet", "who is", "what is", "where is", "when did",
+        "tell me about", "facts about"
+    )
+    private val localCodingKeywords = listOf("html", "css", "javascript", "game", "canvas", "sprite", "debug", "code")
 
     fun shouldSuggestSearch(query: String): Boolean {
         val lower = query.lowercase()
+        if (localCodingKeywords.any { lower.contains(it) } && !lower.contains("search") && !lower.contains("look up")) {
+            return false
+        }
         return currentInfoKeywords.any { lower.contains(it) }
     }
 
@@ -191,8 +200,16 @@ class WebResearchService(
     private fun sanitizeOutgoingQuery(raw: String): String {
         // Send only minimal query terms; strip potential multiline prompts or private context
         return raw.replace(Regex("[\\r\\n]+"), " ")
-            .replace(Regex("^(?:search|look up|research|google|find)\\s+", RegexOption.IGNORE_CASE), "")
+            .replace(
+                Regex(
+                    "^(?:please\\s+|can you\\s+|could you\\s+|help me\\s+)*(?:search(?:\\s+online|\\s+the\\s+web)?(?:\\s+for)?|look\\s+up|research|google|find(?:\\s+out)?(?:\\s+about)?|tell\\s+me\\s+about|facts\\s+about|what\\s+is|who\\s+is|where\\s+is|when\\s+did)\\s+",
+                    RegexOption.IGNORE_CASE
+                ),
+                ""
+            )
+            .replace(Regex("\\s+(?:online|on the internet|for me)\\s*[?.!]*$", RegexOption.IGNORE_CASE), "")
             .trim()
+            .trimEnd('?', '.', '!')
             .take(140)
     }
 

@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 
 enum class ProjectTemplate(val label: String, val description: String) {
+    SIDE_SCROLLER("Side-Scroller Runner", "Mobile touch side-scroller with scrolling world, platforms, coins, obstacles, and jump/move controls."),
     ARCADE("Star Runner (HTML5 Arcade)", "Touch/swipe space dodger with score, particles, and 60fps Canvas loop."),
     PLATFORMER("Hop Bot (Platformer)", "Side-view jump game with gravity, platforms, coins, and touch controls."),
     PUZZLE("Neon Grid (4x4 Puzzle)", "Interactive sliding/matching logic puzzle with move counter."),
@@ -44,21 +45,49 @@ class ProjectWorkspaceManager(
         description: String,
         template: ProjectTemplate
     ): CodingProjectEntity = withContext(Dispatchers.IO) {
-        val cleanName = name.trim().ifEmpty { "Untitled Game" }
+        createProjectFromFiles(
+            name = name,
+            description = description.ifBlank { template.description },
+            templateType = template.name,
+            files = templateFiles(name.trim().ifEmpty { "Untitled Game" }, template)
+        )
+    }
+
+    suspend fun createProjectFromFiles(
+        name: String,
+        description: String,
+        templateType: String = "CUSTOM_AI",
+        files: Map<String, String>
+    ): CodingProjectEntity = withContext(Dispatchers.IO) {
+        val cleanName = name.trim().ifEmpty { "AI Game" }
         val slug = cleanName.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').ifEmpty { "project" }
         val dirName = "${slug}_${System.currentTimeMillis()}"
         val dir = File(projectsRoot, dirName).apply { mkdirs() }
 
-        val files = templateFiles(cleanName, template)
-        for ((fileName, content) in files) {
-            File(dir, fileName).writeText(content)
+        val normalizedFiles = files.toMutableMap()
+        if ("index.html" !in normalizedFiles) {
+            val hasCss = "style.css" in normalizedFiles
+            val hasJs = "game.js" in normalizedFiles
+            normalizedFiles["index.html"] = buildString {
+                appendLine("<!DOCTYPE html>")
+                appendLine("<html lang=\"en\"><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no\"><title>$cleanName</title>")
+                if (hasCss) appendLine("<link rel=\"stylesheet\" href=\"style.css\">")
+                appendLine("</head><body><canvas id=\"game\"></canvas>")
+                if (hasJs) appendLine("<script src=\"game.js\"></script>")
+                appendLine("</body></html>")
+            }
+        }
+
+        for ((fileName, content) in normalizedFiles) {
+            val safeName = fileName.trim().substringAfterLast('/').ifEmpty { "file.txt" }
+            File(dir, safeName).writeText(content)
         }
 
         val now = System.currentTimeMillis()
         val entity = CodingProjectEntity(
             name = cleanName,
-            description = description.ifBlank { template.description },
-            templateType = template.name,
+            description = description.ifBlank { "Created in PocketPal Studio" },
+            templateType = templateType,
             rootDirName = dirName,
             entryFile = "index.html",
             createdAt = now,
@@ -66,6 +95,15 @@ class ProjectWorkspaceManager(
         )
         val id = projectDao.insert(entity)
         entity.copy(id = id)
+    }
+
+    suspend fun writeMultipleFiles(project: CodingProjectEntity, files: Map<String, String>) = withContext(Dispatchers.IO) {
+        for ((fileName, content) in files) {
+            val file = safeResolve(project, fileName) ?: continue
+            file.parentFile?.mkdirs()
+            file.writeText(content)
+        }
+        projectDao.update(project.copy(updatedAt = System.currentTimeMillis()))
     }
 
     suspend fun deleteProject(project: CodingProjectEntity) = withContext(Dispatchers.IO) {
@@ -179,6 +217,272 @@ class ProjectWorkspaceManager(
     }
 
     private fun templateFiles(title: String, template: ProjectTemplate): Map<String, String> = when (template) {
+        ProjectTemplate.SIDE_SCROLLER -> mapOf(
+            "index.html" to """
+                <!DOCTYPE html>
+                <html lang="en">
+                <head>
+                  <meta charset="UTF-8" />
+                  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+                  <title>$title</title>
+                  <link rel="stylesheet" href="style.css" />
+                </head>
+                <body>
+                  <div id="hud">
+                    <span id="score">Score: 0</span>
+                    <span id="coins">Coins: 0</span>
+                  </div>
+                  <canvas id="game"></canvas>
+                  <div id="controls">
+                    <div id="joy"><div id="knob"></div></div>
+                    <button id="jumpBtn">JUMP</button>
+                  </div>
+                  <button id="restartBtn" hidden>Play Again</button>
+                  <script src="game.js"></script>
+                </body>
+                </html>
+            """.trimIndent(),
+            "style.css" to """
+                * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; }
+                body {
+                  background: #0b1220;
+                  color: #f8fafc;
+                  font-family: system-ui, sans-serif;
+                  height: 100vh;
+                  display: flex;
+                  flex-direction: column;
+                  overflow: hidden;
+                  touch-action: none;
+                }
+                #hud {
+                  display: flex;
+                  justify-content: space-between;
+                  padding: 10px 16px;
+                  background: #111827;
+                  border-bottom: 1px solid #1e293b;
+                  font-weight: 700;
+                }
+                #game { flex: 1; width: 100%; display: block; touch-action: none; }
+                #controls {
+                  height: 128px;
+                  background: #0f172a;
+                  border-top: 1px solid #1e293b;
+                  display: flex;
+                  align-items: center;
+                  justify-content: space-between;
+                  padding: 12px 24px;
+                }
+                #joy {
+                  width: 96px;
+                  height: 96px;
+                  border-radius: 50%;
+                  background: rgba(56, 189, 248, 0.16);
+                  border: 2px solid #38bdf8;
+                  position: relative;
+                  touch-action: none;
+                }
+                #knob {
+                  width: 40px;
+                  height: 40px;
+                  border-radius: 50%;
+                  background: #38bdf8;
+                  position: absolute;
+                  left: 50%;
+                  top: 50%;
+                  transform: translate(-50%, -50%);
+                }
+                #jumpBtn {
+                  padding: 20px 34px;
+                  border: none;
+                  border-radius: 16px;
+                  background: #34d399;
+                  color: #022c22;
+                  font-size: 18px;
+                  font-weight: 800;
+                  touch-action: none;
+                }
+                #restartBtn {
+                  position: fixed;
+                  left: 50%;
+                  top: 46%;
+                  transform: translate(-50%, -50%);
+                  padding: 14px 28px;
+                  border: none;
+                  border-radius: 14px;
+                  background: #38bdf8;
+                  color: #042f48;
+                  font-size: 17px;
+                  font-weight: 800;
+                }
+            """.trimIndent(),
+            "game.js" to """
+                const canvas = document.getElementById('game');
+                const ctx = canvas.getContext('2d');
+                const scoreEl = document.getElementById('score');
+                const coinsEl = document.getElementById('coins');
+                const joy = document.getElementById('joy');
+                const knob = document.getElementById('knob');
+                const jumpBtn = document.getElementById('jumpBtn');
+                const restartBtn = document.getElementById('restartBtn');
+
+                let w = 0, h = 0;
+                function fit() { w = canvas.width = canvas.clientWidth; h = canvas.height = canvas.clientHeight; }
+                window.addEventListener('resize', fit);
+                fit();
+
+                let moveX = 0, cameraX = 0, score = 0, coinsCount = 0, alive = true;
+                const player = { x: 100, y: 100, w: 30, h: 42, vx: 0, vy: 0, grounded: false };
+                let platforms = [], coins = [], spikes = [];
+
+                function seedWorld() {
+                  cameraX = 0; score = 0; coinsCount = 0; alive = true;
+                  player.x = 100; player.y = 60; player.vx = 0; player.vy = 0;
+                  platforms = []; coins = []; spikes = [];
+                  for (let i = 0; i < 40; i++) {
+                    const px = 220 + i * 210 + Math.random() * 40;
+                    const py = h - 90 - (i % 3) * 58;
+                    platforms.push({ x: px, y: py, w: 110, h: 14 });
+                    coins.push({ x: px + 55, y: py - 24, r: 9, taken: false });
+                    if (i > 0 && i % 2 === 0) spikes.push({ x: px + 145, w: 22, h: 24 });
+                  }
+                  restartBtn.hidden = true;
+                }
+
+                function doJump() {
+                  if (alive && player.grounded) { player.vy = -12.5; player.grounded = false; }
+                }
+
+                function updateJoy(clientX) {
+                  const rect = joy.getBoundingClientRect();
+                  const maxR = rect.width / 2;
+                  let dx = clientX - (rect.left + maxR);
+                  if (dx > maxR) dx = maxR;
+                  if (dx < -maxR) dx = -maxR;
+                  knob.style.left = (maxR + dx) + 'px';
+                  moveX = dx / maxR;
+                }
+
+                joy.addEventListener('pointerdown', (e) => { joy.setPointerCapture(e.pointerId); updateJoy(e.clientX); });
+                joy.addEventListener('pointermove', (e) => { if (e.buttons > 0) updateJoy(e.clientX); });
+                joy.addEventListener('pointerup', () => { moveX = 0; knob.style.left = '50%'; });
+                joy.addEventListener('pointercancel', () => { moveX = 0; knob.style.left = '50%'; });
+                jumpBtn.addEventListener('pointerdown', (e) => { e.preventDefault(); doJump(); });
+                restartBtn.addEventListener('click', seedWorld);
+
+                window.addEventListener('keydown', (e) => {
+                  if (e.key === 'ArrowRight' || e.key === 'd') moveX = 1;
+                  if (e.key === 'ArrowLeft' || e.key === 'a') moveX = -1;
+                  if (e.key === 'ArrowUp' || e.key === 'w' || e.key === ' ') doJump();
+                });
+                window.addEventListener('keyup', (e) => {
+                  if (['ArrowRight','d','ArrowLeft','a'].includes(e.key)) moveX = 0;
+                });
+
+                function loop() {
+                  const groundY = h - 38;
+                  if (alive) {
+                    player.vx = moveX * 5.2;
+                    player.x = Math.max(20, player.x + player.vx);
+                    player.vy += 0.58;
+                    const prevBottom = player.y + player.h;
+                    player.y += player.vy;
+                    player.grounded = false;
+
+                    if (player.y + player.h >= groundY) {
+                      player.y = groundY - player.h;
+                      player.vy = 0;
+                      player.grounded = true;
+                    }
+                    for (const p of platforms) {
+                      if (player.x + player.w > p.x && player.x < p.x + p.w &&
+                          prevBottom <= p.y + 6 && player.y + player.h >= p.y && player.vy >= 0) {
+                        player.y = p.y - player.h;
+                        player.vy = 0;
+                        player.grounded = true;
+                      }
+                    }
+                    cameraX = Math.max(0, player.x - w * 0.3);
+                    score = Math.max(score, Math.floor(player.x / 10));
+
+                    for (const c of coins) {
+                      if (!c.taken && Math.hypot(player.x + player.w / 2 - c.x, player.y + player.h / 2 - c.y) < c.r + 18) {
+                        c.taken = true;
+                        coinsCount++;
+                      }
+                    }
+                    for (const s of spikes) {
+                      if (player.x + player.w - 4 > s.x && player.x + 4 < s.x + s.w &&
+                          player.y + player.h > groundY - s.h + 4) {
+                        alive = false;
+                        restartBtn.hidden = false;
+                        console.log('Hit obstacle at distance', score);
+                      }
+                    }
+                    scoreEl.textContent = 'Score: ' + score;
+                    coinsEl.textContent = 'Coins: ' + coinsCount;
+                  }
+
+                  // Sky & parallax hills
+                  const grad = ctx.createLinearGradient(0, 0, 0, h);
+                  grad.addColorStop(0, '#0f172a');
+                  grad.addColorStop(1, '#1e3a8a');
+                  ctx.fillStyle = grad;
+                  ctx.fillRect(0, 0, w, h);
+
+                  ctx.fillStyle = '#1e293b';
+                  for (let i = -1; i < 6; i++) {
+                    const hx = ((i * 220) - (cameraX * 0.3) % 220);
+                    ctx.beginPath();
+                    ctx.arc(hx + 110, groundY, 130, Math.PI, 0);
+                    ctx.fill();
+                  }
+
+                  // Ground
+                  ctx.fillStyle = '#059669';
+                  ctx.fillRect(0, groundY, w, 6);
+                  ctx.fillStyle = '#064e3b';
+                  ctx.fillRect(0, groundY + 6, w, h - groundY);
+
+                  ctx.save();
+                  ctx.translate(-cameraX, 0);
+                  ctx.fillStyle = '#38bdf8';
+                  for (const p of platforms) ctx.fillRect(p.x, p.y, p.w, p.h);
+
+                  ctx.fillStyle = '#fbbf24';
+                  for (const c of coins) {
+                    if (!c.taken) { ctx.beginPath(); ctx.arc(c.x, c.y, c.r, 0, Math.PI * 2); ctx.fill(); }
+                  }
+
+                  ctx.fillStyle = '#fb7185';
+                  for (const s of spikes) {
+                    ctx.beginPath();
+                    ctx.moveTo(s.x, groundY);
+                    ctx.lineTo(s.x + s.w / 2, groundY - s.h);
+                    ctx.lineTo(s.x + s.w, groundY);
+                    ctx.closePath();
+                    ctx.fill();
+                  }
+
+                  // Player
+                  ctx.fillStyle = alive ? '#34d399' : '#fb7185';
+                  ctx.fillRect(player.x, player.y, player.w, player.h);
+                  ctx.fillStyle = '#0f172a';
+                  ctx.fillRect(player.x + 18, player.y + 8, 6, 6);
+                  ctx.restore();
+
+                  if (!alive) {
+                    ctx.fillStyle = '#f8fafc';
+                    ctx.font = 'bold 26px system-ui';
+                    ctx.textAlign = 'center';
+                    ctx.fillText('Game Over!', w / 2, h * 0.36);
+                  }
+                  requestAnimationFrame(loop);
+                }
+                seedWorld();
+                console.log('Side-Scroller Runner ready');
+                loop();
+            """.trimIndent()
+        )
         ProjectTemplate.ARCADE -> mapOf(
             "index.html" to """
                 <!DOCTYPE html>
