@@ -65,6 +65,7 @@ data class StudioUiState(
     val editorJumpNonce: Int = 0,
     val previewHtml: String = "",
     val previewLineMappings: List<SourceLineMapping> = emptyList(),
+    val previewVerificationToken: String = "",
     val previewNonce: Int = 0,
     val activePane: StudioPane = StudioPane.CODE,
     val targetPlatform: StudioTargetPlatform = StudioTargetPlatform.HTML5_TOUCH,
@@ -113,6 +114,9 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
 
     @Volatile
     private var pendingVerificationNonce: Int = -1
+
+    @Volatile
+    private var pendingVerificationToken: String = ""
 
     init {
         viewModelScope.launch {
@@ -172,6 +176,7 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                     hasUnsavedChanges = false,
                     previewHtml = bundle.html,
                     previewLineMappings = bundle.lineMappings,
+                    previewVerificationToken = bundle.verificationToken,
                     previewNonce = it.previewNonce + 1,
                     targetPlatform = inferredPlatform,
                     rg35xxspPadEnabled = inferredPlatform == StudioTargetPlatform.RG35XXSP_HTML5 && !text.contains("data-key="),
@@ -282,6 +287,7 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                     hasUnsavedChanges = false,
                     previewHtml = bundle.html,
                     previewLineMappings = bundle.lineMappings,
+                    previewVerificationToken = bundle.verificationToken,
                     previewNonce = it.previewNonce + 1,
                     debugLogs = if (switchToPreview) emptyList() else it.debugLogs,
                     validationReport = validation,
@@ -388,14 +394,21 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
     }
 
     /**
-     * Called by LivePreviewPane after WebView finishes rendering and executes `window.__pocketpalCheckStateNow()`.
+     * Called by LivePreviewPane after WebView executes sealed `window.__ppRun_<TOKEN>.run()` verification
+     * and posts via `PocketPalDebug.reportVerification(token, json)`.
      */
-    fun onPreviewSmokeTestCompleted(nonce: Int, rawJson: String?) {
-        val parsed = parseSmokeJson(rawJson)
+    fun onPreviewSmokeTestCompleted(nonce: Int, reportedToken: String?, rawJson: String?) {
+        val expectedToken = if (nonce == pendingVerificationNonce) {
+            pendingVerificationToken
+        } else {
+            _uiState.value.previewVerificationToken
+        }
+        val parsed = parseSmokeJson(rawJson, expectedToken, reportedToken)
         val isNative = _uiState.value.targetPlatform == StudioTargetPlatform.RG35XXSP_NATIVE
         val currentErrors = consoleDeduplicator.snapshot().filter { it.severity == ConsoleSeverity.ERROR }
 
         val notes = mutableListOf<String>()
+        if (!parsed.bridgeTokenValid) notes.add("Verification bridge token invalid or mismatched")
         if (parsed.readyState != "complete") notes.add("DOM readyState=${parsed.readyState}")
         if (parsed.domNodeCount == 0) notes.add("DOM appears empty (0 elements)")
         if (parsed.canvasCount > 0 && parsed.nonZeroCanvasCount == 0) notes.add("Canvas size is 0x0")
@@ -403,13 +416,17 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
         if (parsed.canvasCount > 0 && !parsed.canvasPainted) notes.add("Canvas did not draw any visible pixels")
         if (currentErrors.isNotEmpty()) notes.add("${currentErrors.size} runtime console error(s) captured")
         if (notes.isEmpty()) {
-            notes.add("DOM (${parsed.domNodeCount} nodes), canvas (${parsed.nonZeroCanvasCount}/${parsed.canvasCount}), RAF=${parsed.frameTickOk} OK")
+            notes.add(
+                "DOM (${parsed.domNodeCount} nodes), canvas (${parsed.nonZeroCanvasCount}/${parsed.canvasCount}), " +
+                    "RAF=${parsed.rafFrameCount}, controls=${parsed.controlsTestedCount}"
+            )
         }
 
         val passed = if (isNative) {
             currentErrors.isEmpty() && parsed.domNodeCount > 0
         } else {
-            parsed.domNodeCount > 0 &&
+            parsed.bridgeTokenValid &&
+                parsed.domNodeCount > 0 &&
                 (parsed.canvasCount == 0 || (parsed.nonZeroCanvasCount > 0 && parsed.canvasPainted)) &&
                 parsed.context2dOk &&
                 currentErrors.isEmpty()
@@ -436,12 +453,14 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
         val deferred = CompletableDeferred<PreviewVerificationResult>()
         val nextNonce = _uiState.value.previewNonce + 1
         pendingVerificationNonce = nextNonce
+        pendingVerificationToken = bundle.verificationToken
         pendingVerificationDeferred = deferred
 
         _uiState.update {
             it.copy(
                 previewHtml = bundle.html,
                 previewLineMappings = bundle.lineMappings,
+                previewVerificationToken = bundle.verificationToken,
                 previewNonce = nextNonce,
                 debugLogs = emptyList()
             )
@@ -458,6 +477,7 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
         return PreviewVerificationResult(
             readyState = "timeout",
             domNodeCount = 0,
+            bridgeTokenValid = false,
             runtimeErrors = caughtErrors,
             functionalCheckNotes = listOf("Preview verification timed out after 4.5s."),
             passed = false
@@ -611,6 +631,7 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                         hasUnsavedChanges = false,
                         previewHtml = bundle.html,
                         previewLineMappings = bundle.lineMappings,
+                        previewVerificationToken = bundle.verificationToken,
                         previewNonce = it.previewNonce + 1,
                         validationReport = report.validationReport,
                         lastVerification = report.verificationResult ?: it.lastVerification,
@@ -733,6 +754,7 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                         hasUnsavedChanges = false,
                         previewHtml = bundle.html,
                         previewLineMappings = bundle.lineMappings,
+                        previewVerificationToken = bundle.verificationToken,
                         previewNonce = it.previewNonce + 1,
                         validationReport = report.validationReport,
                         lastVerification = report.verificationResult ?: it.lastVerification,
@@ -867,7 +889,10 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
             )
 
             val finalText = result.text.ifBlank { result.error ?: "(Stopped)" }
-            val bundle = CodeBundleExtractor.extract(finalText)
+            val rawBundle = CodeBundleExtractor.extract(finalText)
+            val incompleteOrAborted = (result.abortedReason != null || rawBundle?.recoveredFromUnclosedFence == true) &&
+                (rawBundle == null || !WebCodeValidator.isCompleteAndValid(rawBundle.files))
+            val bundle = if (incompleteOrAborted) null else rawBundle
             val singleCode = bundle?.files?.get(_uiState.value.activeFileName)
                 ?: bundle?.files?.values?.firstOrNull()
 
@@ -876,7 +901,12 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                     isAiGenerating = false,
                     aiReply = finalText,
                     aiExtractedCode = singleCode,
-                    aiExtractedBundle = bundle
+                    aiExtractedBundle = bundle,
+                    statusMessage = if (incompleteOrAborted) {
+                        "Model output was truncated/aborted and rejected by completeness checks; try again with a more focused prompt."
+                    } else {
+                        it.statusMessage
+                    }
                 )
             }
         }
@@ -890,6 +920,18 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
         } else {
             val single = _uiState.value.aiExtractedCode ?: return
             mapOf(_uiState.value.activeFileName to single)
+        }
+
+        val completenessIssues = WebCodeValidator.validateCompleteness(candidateFiles)
+        if ((bundle?.recoveredFromUnclosedFence == true && !WebCodeValidator.isCompleteAndValid(candidateFiles)) ||
+            completenessIssues.isNotEmpty()
+        ) {
+            _uiState.update {
+                it.copy(
+                    statusMessage = "Rejected incomplete AI code: ${completenessIssues.firstOrNull()?.message ?: "unclosed/truncated output"}"
+                )
+            }
+            return
         }
 
         viewModelScope.launch {
@@ -940,6 +982,7 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                         hasUnsavedChanges = false,
                         previewHtml = previewBundle.html,
                         previewLineMappings = previewBundle.lineMappings,
+                        previewVerificationToken = previewBundle.verificationToken,
                         validationReport = validation,
                         lastVerification = verification,
                         checkpoints = checkpoints,
@@ -974,6 +1017,7 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                         hasUnsavedChanges = false,
                         previewHtml = bundle.html,
                         previewLineMappings = bundle.lineMappings,
+                        previewVerificationToken = bundle.verificationToken,
                         previewNonce = it.previewNonce + 1,
                         debugLogs = emptyList(),
                         validationReport = validation,
@@ -1161,15 +1205,26 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
         return true
     }
 
-    private fun parseSmokeJson(raw: String?): PreviewVerificationResult {
+    private fun parseSmokeJson(
+        raw: String?,
+        expectedToken: String?,
+        reportedToken: String?
+    ): PreviewVerificationResult {
         if (raw.isNullOrBlank() || raw == "null") {
-            return PreviewVerificationResult(readyState = "unreadable", passed = false)
+            return PreviewVerificationResult(
+                readyState = "unreadable",
+                bridgeTokenValid = expectedToken.isNullOrBlank(),
+                passed = false
+            )
         }
         val cleanJson = if (raw.startsWith("\"") && raw.endsWith("\"")) {
             JSONObject("{\"v\":$raw}").optString("v", raw)
         } else raw
         return runCatching {
             val obj = JSONObject(cleanJson)
+            val payloadToken = obj.optString("token", "")
+            val tokenValid = expectedToken.isNullOrBlank() ||
+                (reportedToken == expectedToken && payloadToken == expectedToken)
             PreviewVerificationResult(
                 readyState = obj.optString("readyState", "unknown"),
                 domNodeCount = obj.optInt("domNodeCount", 0),
@@ -1177,8 +1232,21 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                 nonZeroCanvasCount = obj.optInt("nonZeroCanvasCount", 0),
                 context2dOk = obj.optBoolean("context2dOk", true),
                 canvasPainted = obj.optBoolean("canvasPainted", true),
-                frameTickOk = obj.optBoolean("frameTickOk", false)
+                frameTickOk = obj.optBoolean("frameTickOk", false),
+                bridgeTokenValid = tokenValid,
+                rafFrameCount = obj.optInt("rafFrameCount", 0),
+                interactionCount = obj.optInt("interactionCount", 0),
+                controlsTestedCount = obj.optInt("controlsTestedCount", 0),
+                canvasPixelDelta = obj.optBoolean("canvasPixelDelta", false),
+                domStateDelta = obj.optBoolean("domStateDelta", false),
+                durationMs = obj.optLong("durationMs", 0L)
             )
-        }.getOrDefault(PreviewVerificationResult(readyState = "parse_error", passed = false))
+        }.getOrDefault(
+            PreviewVerificationResult(
+                readyState = "parse_error",
+                bridgeTokenValid = expectedToken.isNullOrBlank(),
+                passed = false
+            )
+        )
     }
 }

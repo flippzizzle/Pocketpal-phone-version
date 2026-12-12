@@ -1,6 +1,5 @@
 package com.example.studio
 
-import com.steadystate.css.parser.CSSOMParser
 import com.steadystate.css.parser.SACParserCSS3
 import java.io.StringReader
 import org.jsoup.Jsoup
@@ -554,9 +553,9 @@ object WebCodeValidator {
             issues.add(ValidationIssue(fileName, line, ValidationSeverity.ERROR, "CSS_UNCLOSED_BRACE", "Missing $depth closing '}' in CSS."))
         }
 
-        // Real CSS3 parser pass via CSSOMParser + SACParserCSS3 (only when balanced delimiters exist, or to pinpoint declaration errors)
+        // Real CSS3 parser pass via SACParserCSS3 (supports CSS3 rules, var(), calc() without CSSOM DOM dependencies)
         if (issues.isEmpty()) {
-            val parser = CSSOMParser(SACParserCSS3())
+            val parser = SACParserCSS3()
             parser.setErrorHandler(object : ErrorHandler {
                 override fun warning(exception: CSSParseException) = Unit
 
@@ -570,8 +569,6 @@ object WebCodeValidator {
 
                 private fun recordCssParseException(ex: CSSParseException) {
                     val msg = ex.message.orEmpty()
-                    // CSSParser 0.9.30 predates CSS Custom Properties (--var) and CSS4 selectors/functions;
-                    // filter known benign CSS3-vs-CSS4 tokens on lines using custom vars/functions while flagging real broken syntax.
                     val lineNum = ex.lineNumber.takeIf { it > 0 }
                     val lineText = lineNum?.let { css.lines().getOrNull(it - 1) }.orEmpty()
                     val benignCustomProp = msg.contains("Encountered \"--\"") ||
@@ -590,9 +587,17 @@ object WebCodeValidator {
                 }
             })
             runCatching {
-                parser.parseStyleSheet(InputSource(StringReader(css)), null, null)
+                parser.parseStyleSheet(InputSource(StringReader(css)))
             }.onFailure { err ->
-                issues.add(ValidationIssue(fileName, null, ValidationSeverity.ERROR, "CSS_PARSE_ERROR", err.message ?: "CSS parser failed."))
+                issues.add(
+                    ValidationIssue(
+                        fileName,
+                        null,
+                        ValidationSeverity.ERROR,
+                        "CSS_PARSE_ERROR",
+                        err.message ?: err::class.simpleName ?: "CSS parser failed."
+                    )
+                )
             }
         }
 
@@ -878,7 +883,7 @@ object WebCodeValidator {
         val astIssues = mutableListOf<ValidationIssue>()
         val env = CompilerEnvirons().apply {
             languageVersion = RhinoContext.VERSION_ES6
-            isRecoverFromErrors = false
+            setRecoverFromErrors(false)
             isGenerateDebugInfo = false
             isGeneratingSource = false
             isStrictMode = false
@@ -935,8 +940,9 @@ object WebCodeValidator {
         val lines = py.lines()
         lines.forEachIndexed { idx, lineText ->
             val trimmed = lineText.trim()
-            if (inTripleQuote != null) {
-                if (trimmed.contains(inTripleQuote!!)) inTripleQuote = null
+            val activeTriple = inTripleQuote
+            if (activeTriple != null) {
+                if (trimmed.contains(activeTriple)) inTripleQuote = null
                 return@forEachIndexed
             }
             if (trimmed.startsWith("\"\"\"") && trimmed.indexOf("\"\"\"", 3) < 0) {

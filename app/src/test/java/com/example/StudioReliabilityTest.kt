@@ -6,17 +6,21 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.ai.GenerationResult
 import com.example.ai.LocalInferenceEngine
 import com.example.ai.RepetitionGuard
+import com.example.ai.TokenBudget
 import com.example.data.db.PocketPalDatabase
 import com.example.data.prefs.SettingsStore
 import com.example.studio.CodeBundleExtractor
 import com.example.studio.ConsoleErrorDeduplicator
 import com.example.studio.ConsoleSeverity
+import com.example.studio.DeduplicatedLogEntry
 import com.example.studio.ErrorLogFormatter
 import com.example.studio.GemmaRepairSelfTestRunner
 import com.example.studio.LocalEngineStudioInferenceClient
 import com.example.studio.PreviewVerificationResult
 import com.example.studio.ProjectWorkspaceManager
+import com.example.studio.RepairDeltaComparator
 import com.example.studio.RepairOutcomeStatus
+import com.example.studio.RepairPipelinePhase
 import com.example.studio.SourceMapper
 import com.example.studio.StudioContextBuilder
 import com.example.studio.StudioInferenceClient
@@ -28,6 +32,7 @@ import com.example.studio.WebCodeValidator
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.util.zip.ZipInputStream
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.After
@@ -791,5 +796,382 @@ Line</h1>", "new": "<h1 id=\"t\">New</h1>",}}
         assertTrue(eval.reason.contains("blank", ignoreCase = true))
         workspace.deleteProject(canvasProj)
         assertNotNull(blankClient.activeModelLabel())
+    }
+
+    @Test
+    fun `real parsers catch invalid js statements css parse errors malformed html and stub placeholders`() {
+        // 1. Rhino parse-only AST catches balanced-brace JS statement syntax error
+        val badJsStmt = mapOf(
+            "index.html" to "<!DOCTYPE html><html><body><canvas id='game'></canvas><script src='game.js'></script></body></html>",
+            "game.js" to "const x = 1 2;\nfunction ok() { return x; }"
+        )
+        val jsAstReport = WebCodeValidator.validateProjectFiles(badJsStmt)
+        assertFalse(jsAstReport.isValid)
+        assertTrue(jsAstReport.errors.any { it.fileName == "game.js" && it.code == "JS_SYNTAX_ERROR" })
+
+        // 2. SACParserCSS3 catches broken CSS declarations while accepting :root/var()
+        val badCss = mapOf(
+            "index.html" to "<!DOCTYPE html><html><head><link rel='stylesheet' href='style.css'></head><body><div id='a'></div></body></html>",
+            "style.css" to ":root { --bg: #111; } body { width: ; }"
+        )
+        val cssReport = WebCodeValidator.validateProjectFiles(badCss)
+        assertFalse(cssReport.isValid)
+        assertTrue(cssReport.errors.any { it.fileName == "style.css" && it.code == "CSS_PARSE_ERROR" })
+
+        // 3. Jsoup HTML parser catches unclosed structural elements
+        val badHtml = mapOf(
+            "index.html" to "<!DOCTYPE html><html><body><div><span>unclosed</div></body></html>"
+        )
+        val htmlReport = WebCodeValidator.validateProjectFiles(badHtml)
+        assertFalse(htmlReport.isValid)
+        assertTrue(htmlReport.errors.any { it.fileName == "index.html" && it.code.startsWith("HTML_") })
+
+        // 4. Independent completeness rejects stub placeholders even if syntax compiles
+        val stubFiles = mapOf(
+            "index.html" to "<!DOCTYPE html><html><body><canvas id='game'></canvas><script src='game.js'></script></body></html>",
+            "game.js" to "const c = document.getElementById('game');\n// ... rest of implementation"
+        )
+        val completenessIssues = WebCodeValidator.validateCompleteness(stubFiles)
+        assertTrue(completenessIssues.any { it.code == "INCOMPLETE_STUB_PLACEHOLDER" })
+    }
+
+    @Test
+    fun `incremental repair fixes two errors across separate attempts without blocking partial progress`() = runTest {
+        val proj = workspace.createProjectFromFiles(
+            name = "Multi Error Incremental",
+            description = "Two errors fixed incrementally",
+            files = mapOf(
+                "index.html" to "<!DOCTYPE html><html><body><canvas id='game'></canvas><script src='game.js'></script></body></html>",
+                "game.js" to "const c = document.getElementById('wrongCanvas');\nconst speed = ;\nconst ctx = c.getContext('2d');\nctx.fillRect(0, 0, speed, 10);"
+            )
+        )
+
+        var step = 0
+        val incrementalClient = object : StudioInferenceClient {
+            override fun isReady() = true
+            override fun activeModelLabel() = "Incremental-Fixer"
+            override suspend fun generate(
+                systemInstruction: String,
+                historyTurns: List<Pair<String, String>>,
+                userPrompt: String,
+                useCodingPreset: Boolean,
+                onChunk: suspend (String) -> Unit
+            ): GenerationResult {
+                step++
+                val text = if (step == 1) {
+                    // Attempt 1 fixes ONLY error 1 (2 -> 1 errors); file is not yet error-free!
+                    """```tool_call
+                    {"tool":"patch_file","args":{"name":"game.js","search":"getElementById('wrongCanvas')","replace":"getElementById('game')"}}
+                    ```""".trimIndent()
+                } else {
+                    // Attempt 2 fixes remaining error 2 (1 -> 0 errors)
+                    """```tool_call
+                    {"tool":"patch_file","args":{"name":"game.js","search":"const speed = ;","replace":"const speed = 12;"}}
+                    ```""".trimIndent()
+                }
+                return GenerationResult(text = text, ttftMs = 6L, tokensPerSec = 50f)
+            }
+        }
+
+        val report = StudioRepairOrchestrator(workspace, incrementalClient).runAutonomousTask(
+            project = proj,
+            task = "Fix both errors incrementally",
+            activeFileName = "game.js",
+            targetPlatformLabel = "HTML5",
+            extraMemoryBlock = "",
+            baselineRuntimeErrors = emptyList(),
+            maxContextChars = 6000,
+            useCodingPreset = true,
+            maxIterations = 3,
+            previewVerifier = { p, _ ->
+                val js = workspace.readFile(p, "game.js")
+                val ok = js.contains("getElementById('game')") && js.contains("const speed = 12;")
+                PreviewVerificationResult(
+                    readyState = "complete",
+                    domNodeCount = 2,
+                    canvasCount = 1,
+                    nonZeroCanvasCount = 1,
+                    canvasPainted = ok,
+                    frameTickOk = ok,
+                    bridgeTokenValid = true,
+                    passed = ok
+                )
+            },
+            onProgress = {}
+        )
+
+        assertEquals(RepairOutcomeStatus.VERIFIED_FIXED, report.outcomeStatus)
+        assertEquals(2, report.iterationsRun)
+        val savedJs = workspace.readFile(proj, "game.js")
+        assertTrue(savedJs.contains("getElementById('game')"))
+        assertTrue(savedJs.contains("const speed = 12;"))
+        val savedState = workspace.loadRepairTaskState(proj)
+        assertNotNull(savedState)
+        assertEquals(RepairPipelinePhase.COMPLETED, savedState!!.phase)
+        assertEquals(2, savedState.repairAttemptsUsed)
+        workspace.deleteProject(proj)
+    }
+
+    @Test
+    fun `read only tool turns are separated from repair attempt budget and incomplete outputs are rejected`() = runTest {
+        val proj = workspace.createProjectFromFiles(
+            name = "Read Separation Game",
+            description = "Test read budget vs repair budget",
+            files = mapOf(
+                "index.html" to "<!DOCTYPE html><html><body><canvas id='game'></canvas><script src='game.js'></script></body></html>",
+                "game.js" to "const c = document.getElementById('badId');\nconst ctx = c.getContext('2d');\nctx.fillRect(0, 0, 10, 10);"
+            )
+        )
+
+        var step = 0
+        val client = object : StudioInferenceClient {
+            override fun isReady() = true
+            override fun activeModelLabel() = "Reader-Then-Fixer"
+            override suspend fun generate(
+                systemInstruction: String,
+                historyTurns: List<Pair<String, String>>,
+                userPrompt: String,
+                useCodingPreset: Boolean,
+                onChunk: suspend (String) -> Unit
+            ): GenerationResult {
+                step++
+                return when (step) {
+                    1 -> GenerationResult(
+                        text = """```tool_call
+                        {"tool":"list_files"}
+                        ```""".trimIndent(),
+                        ttftMs = 4L,
+                        tokensPerSec = 50f
+                    )
+                    2 -> GenerationResult(
+                        text = """```tool_call
+                        {"tool":"read_file","args":{"name":"game.js"}}
+                        ```""".trimIndent(),
+                        ttftMs = 4L,
+                        tokensPerSec = 50f
+                    )
+                    else -> GenerationResult(
+                        text = """```tool_call
+                        {"tool":"patch_file","args":{"name":"game.js","search":"getElementById('badId')","replace":"getElementById('game')"}}
+                        ```""".trimIndent(),
+                        ttftMs = 4L,
+                        tokensPerSec = 50f
+                    )
+                }
+            }
+        }
+
+        // maxIterations = 1 allows ONLY 1 repair attempt, yet 2 prior read turns must still succeed!
+        val report = StudioRepairOrchestrator(workspace, client).runAutonomousTask(
+            project = proj,
+            task = "Inspect then fix ID",
+            activeFileName = "game.js",
+            targetPlatformLabel = "HTML5",
+            extraMemoryBlock = "",
+            baselineRuntimeErrors = emptyList(),
+            maxContextChars = 6000,
+            useCodingPreset = true,
+            maxIterations = 1,
+            previewVerifier = { p, _ ->
+                val ok = workspace.readFile(p, "game.js").contains("getElementById('game')")
+                PreviewVerificationResult(readyState = "complete", domNodeCount = 2, canvasCount = 1, nonZeroCanvasCount = 1, frameTickOk = ok, bridgeTokenValid = true, passed = ok)
+            },
+            onProgress = {}
+        )
+
+        assertEquals(RepairOutcomeStatus.VERIFIED_FIXED, report.outcomeStatus)
+        val taskState = workspace.loadRepairTaskState(proj)!!
+        assertEquals(2, taskState.readIterationsUsed)
+        assertEquals(1, taskState.repairAttemptsUsed)
+
+        // Aborted incomplete unclosed generation must be rejected and project left intact
+        val abortedProj = workspace.createProjectFromFiles(
+            name = "Aborted Output Guard",
+            description = "Reject aborted incomplete fence",
+            files = mapOf(
+                "index.html" to "<!DOCTYPE html><html><body><canvas id='game'></canvas><script src='game.js'></script></body></html>",
+                "game.js" to "const original = true;"
+            )
+        )
+        val abortedClient = object : StudioInferenceClient {
+            override fun isReady() = true
+            override fun activeModelLabel() = "Aborted-Model"
+            override suspend fun generate(
+                systemInstruction: String,
+                historyTurns: List<Pair<String, String>>,
+                userPrompt: String,
+                useCodingPreset: Boolean,
+                onChunk: suspend (String) -> Unit
+            ): GenerationResult = GenerationResult(
+                text = "```javascript\nfunction partial( { // ... rest of code",
+                ttftMs = 5L,
+                tokensPerSec = 20f,
+                abortedReason = "Generation limit reached"
+            )
+        }
+        val abortedReport = StudioRepairOrchestrator(workspace, abortedClient).runAutonomousTask(
+            project = abortedProj,
+            task = "Break with aborted output",
+            activeFileName = "game.js",
+            targetPlatformLabel = "HTML5",
+            extraMemoryBlock = "",
+            baselineRuntimeErrors = emptyList(),
+            maxContextChars = 6000,
+            useCodingPreset = true,
+            maxIterations = 1,
+            previewVerifier = { _, _ -> PreviewVerificationResult(passed = true) },
+            onProgress = {}
+        )
+        assertEquals(RepairOutcomeStatus.BLOCKED_OR_FAILED, abortedReport.outcomeStatus)
+        assertEquals("const original = true;", workspace.readFile(abortedProj, "game.js"))
+
+        workspace.deleteProject(proj)
+        workspace.deleteProject(abortedProj)
+    }
+
+    @Test
+    fun `delta comparator rejects any newly introduced runtime error and invalid bridge token`() {
+        val preRuntime = listOf(
+            DeduplicatedLogEntry(1L, "RUNTIME|game.js:10|ReferenceError: oldA", ConsoleSeverity.ERROR, "ReferenceError: oldA", "game.js", 10, "game.js:10", 1, "00:00:01", "00:00:01"),
+            DeduplicatedLogEntry(2L, "RUNTIME|game.js:20|ReferenceError: oldB", ConsoleSeverity.ERROR, "ReferenceError: oldB", "game.js", 20, "game.js:20", 1, "00:00:01", "00:00:01")
+        )
+        val postNewRuntime = listOf(
+            DeduplicatedLogEntry(3L, "RUNTIME|game.js:15|TypeError: brandNewCrash", ConsoleSeverity.ERROR, "TypeError: brandNewCrash", "game.js", 15, "game.js:15", 1, "00:00:02", "00:00:02")
+        )
+
+        // Total runtime errors dropped from 2 -> 1, yet post introduces a brand new runtime signature -> MUST REJECT as regression!
+        val regEval = RepairDeltaComparator.evaluate(
+            preValidation = com.example.studio.ValidationReport(emptyList()),
+            preRuntimeErrors = preRuntime,
+            postValidation = com.example.studio.ValidationReport(emptyList()),
+            postVerification = PreviewVerificationResult(
+                readyState = "complete",
+                domNodeCount = 3,
+                canvasCount = 1,
+                nonZeroCanvasCount = 1,
+                bridgeTokenValid = true,
+                runtimeErrors = postNewRuntime,
+                passed = false
+            ),
+            isWebProject = true
+        )
+        assertTrue(regEval.isRegression)
+        assertTrue(regEval.reason.contains("new runtime error", ignoreCase = true))
+
+        // Invalid sealed bridge token -> MUST REJECT as regression
+        val tokenEval = RepairDeltaComparator.evaluate(
+            preValidation = com.example.studio.ValidationReport(emptyList()),
+            preRuntimeErrors = emptyList(),
+            postValidation = com.example.studio.ValidationReport(emptyList()),
+            postVerification = PreviewVerificationResult(
+                readyState = "complete",
+                domNodeCount = 3,
+                canvasCount = 1,
+                nonZeroCanvasCount = 1,
+                bridgeTokenValid = false,
+                passed = true
+            ),
+            isWebProject = true
+        )
+        assertTrue(tokenEval.isRegression)
+        assertTrue(tokenEval.reason.contains("token", ignoreCase = true))
+    }
+
+    @Test
+    fun `crash safe transaction journal rolls back multi file writes on exception and cancellation and seals preview token`() = runTest {
+        val proj = workspace.createProjectFromFiles(
+            name = "Tx Crash Recovery",
+            description = "Crash-safe multi-file tx",
+            files = mapOf(
+                "index.html" to "<!DOCTYPE html><html><body><canvas id='game'></canvas><script src='game.js'></script></body></html>",
+                "game.js" to "const txState = 'CLEAN_V1';"
+            )
+        )
+
+        // Simulate mid-transaction crash after writing the first file
+        var crashThrown = false
+        try {
+            workspace.writeMultipleFiles(
+                proj,
+                mapOf("game.js" to "const txState = 'DIRTY_PARTIAL';", "orphan.js" to "console.log('leftover');")
+            ) {
+                throw RuntimeException("Simulated mid-write crash")
+            }
+        } catch (_: RuntimeException) {
+            crashThrown = true
+        }
+        assertTrue(crashThrown)
+        assertFalse(workspace.hasInterruptedTransaction(proj))
+        assertEquals("const txState = 'CLEAN_V1';", workspace.readFile(proj, "game.js"))
+        assertFalse(workspace.listProjectFiles(proj).any { it.name == "orphan.js" })
+
+        // Simulate coroutine cancellation mid-transaction -> NonCancellable rollback still restores V1
+        var cancelledThrown = false
+        try {
+            workspace.writeMultipleFiles(
+                proj,
+                mapOf("game.js" to "const txState = 'CANCELLED_PARTIAL';", "orphan2.js" to "console.log('c');")
+            ) {
+                throw CancellationException("Simulated user cancel mid-write")
+            }
+        } catch (_: CancellationException) {
+            cancelledThrown = true
+        }
+        assertTrue(cancelledThrown)
+        assertEquals("const txState = 'CLEAN_V1';", workspace.readFile(proj, "game.js"))
+        assertFalse(workspace.listProjectFiles(proj).any { it.name == "orphan2.js" })
+
+        // Verify sealed preview verification bundle embeds unique __ppRun_ + TOKEN entrypoint
+        val bundle = workspace.buildPreviewHtmlWithSourceMap(proj, injectDebugBridge = true)
+        assertTrue(bundle.verificationToken.length >= 16)
+        assertTrue(bundle.html.contains("'__ppRun_' + TOKEN"))
+        assertTrue(bundle.html.contains("('${bundle.verificationToken}')"))
+        assertTrue(bundle.html.contains("reportVerification"))
+
+        workspace.deleteProject(proj)
+    }
+
+    @Test
+    fun `token budget overflow retry compacts prompt and drops history cleanly`() = runTest {
+        val bigHistory = (1..8).map { i ->
+            (if (i % 2 == 0) "assistant" else "user") to "Historical message $i ".repeat(20)
+        }
+        val bigPrompt = (1..200).joinToString("\n") { "const item_$it = 'payload_data_$it';" }
+
+        var observedAttempts = 0
+        var secondAttemptHistoryEmpty = false
+        var secondAttemptSmallerTokens = false
+        var firstAttemptTokens = 0
+
+        val res = LocalInferenceEngine.runAttemptLoopWithOverflowRetry(
+            windowTokens = TokenBudget.DEFAULT_WINDOW_TOKENS,
+            reservedOutputTokens = TokenBudget.DEFAULT_RESERVED_OUTPUT_TOKENS,
+            systemInstruction = "System instructions",
+            historyMessages = bigHistory,
+            userPrompt = bigPrompt,
+            maxOverflowRetries = 2
+        ) { attemptIndex, fitted, _ ->
+            observedAttempts++
+            if (attemptIndex == 0) {
+                firstAttemptTokens = fitted.estimatedInputTokens
+                GenerationResult(
+                    text = "",
+                    ttftMs = 0L,
+                    tokensPerSec = 0f,
+                    error = "Inference failed: Status Code: 3. Message: Input token ids are too long. Exceeding the maximum number of tokens allowed: 4591 >= 4096"
+                )
+            } else {
+                secondAttemptHistoryEmpty = fitted.historyMessages.isEmpty()
+                secondAttemptSmallerTokens = fitted.estimatedInputTokens < firstAttemptTokens
+                GenerationResult(text = "Recovered cleanly!", ttftMs = 12L, tokensPerSec = 42f)
+            }
+        }
+
+        assertEquals(2, observedAttempts)
+        assertTrue(secondAttemptHistoryEmpty)
+        assertTrue(secondAttemptSmallerTokens)
+        assertEquals("Recovered cleanly!", res.text)
+        assertEquals(1, res.overflowRetriesUsed)
+        assertEquals(null, res.error)
     }
 }

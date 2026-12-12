@@ -11,6 +11,7 @@ import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
+import com.google.ai.edge.litertlm.ExperimentalApi
 import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.ModelInfo
 import com.google.ai.edge.litertlm.SamplerConfig
@@ -280,6 +281,7 @@ class LocalInferenceEngine(
                             samplerConfig = samplerConfig,
                             maxOutputTokens = attemptOutputReserve,
                             options = options,
+                            codingPresetActive = options.useCodingPreset && settings.codingPresetEnabled,
                             effectiveTemp = effectiveTemp,
                             attemptIndex = attempt,
                             onChunk = onChunk
@@ -302,12 +304,14 @@ class LocalInferenceEngine(
         }
     }
 
+    @OptIn(ExperimentalApi::class)
     private suspend fun executeSingleNativeAttempt(
         activeEngine: Engine,
         fitted: TokenBudget.FittedConversation,
         samplerConfig: SamplerConfig,
         maxOutputTokens: Int,
         options: GenerationOptions,
+        codingPresetActive: Boolean,
         effectiveTemp: Double,
         attemptIndex: Int,
         onChunk: suspend (String) -> Unit
@@ -420,7 +424,7 @@ class LocalInferenceEngine(
                 telemetrySrc = "Measured Chunks (Token count unavailable)"
             }
 
-            val presetTag = if (options.useCodingPreset && settings.codingPresetEnabled) {
+            val presetTag = if (codingPresetActive) {
                 "coding(${"%.2f".format(effectiveTemp)})"
             } else {
                 "chat(${"%.2f".format(effectiveTemp)})"

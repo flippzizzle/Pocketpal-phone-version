@@ -7,6 +7,7 @@ import com.example.ai.LocalInferenceEngine
 import com.example.data.db.CodingProjectEntity
 import com.example.data.prefs.AppSettings
 import com.example.data.prefs.SettingsStore
+import java.security.MessageDigest
 import java.util.UUID
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -100,14 +101,24 @@ object RepairDeltaComparator {
         postVerification: PreviewVerificationResult?,
         isWebProject: Boolean
     ): DeltaEvaluation {
-        val preSigs = buildSet {
-            preValidation.errors.forEach { add("STATIC|${it.fileName}:${it.line ?: -1}|${it.code}|${it.message}") }
-            preRuntimeErrors.filter { it.severity == ConsoleSeverity.ERROR }.forEach { add(it.signature) }
-        }
-        val postSigs = buildSet {
-            postValidation.errors.forEach { add("STATIC|${it.fileName}:${it.line ?: -1}|${it.code}|${it.message}") }
-            postVerification?.runtimeErrors?.filter { it.severity == ConsoleSeverity.ERROR }?.forEach { add(it.signature) }
-        }
+        val preStaticSigs = preValidation.errors
+            .map { "STATIC|${it.fileName}:${it.line ?: -1}|${it.code}|${it.message}" }
+            .toSet()
+        val preRuntimeSigs = preRuntimeErrors
+            .filter { it.severity == ConsoleSeverity.ERROR }
+            .map { it.signature }
+            .toSet()
+        val postStaticSigs = postValidation.errors
+            .map { "STATIC|${it.fileName}:${it.line ?: -1}|${it.code}|${it.message}" }
+            .toSet()
+        val postRuntimeSigs = postVerification?.runtimeErrors
+            ?.filter { it.severity == ConsoleSeverity.ERROR }
+            ?.map { it.signature }
+            ?.toSet()
+            .orEmpty()
+
+        val preSigs = preStaticSigs + preRuntimeSigs
+        val postSigs = postStaticSigs + postRuntimeSigs
 
         // 1. Static validation regressions
         if (!postValidation.isValid) {
@@ -121,9 +132,29 @@ object RepairDeltaComparator {
             )
         }
 
-        // 2. If web project & preview verification ran, check functional & error delta
+        // 2. If web project & preview verification ran, check sealed bridge, functional checks, & error delta
         if (isWebProject && postVerification != null) {
-            val newlyIntroduced = postSigs - preSigs
+            if (!postVerification.bridgeTokenValid) {
+                return DeltaEvaluation(
+                    preSignatures = preSigs,
+                    postSignatures = postSigs,
+                    isRegression = true,
+                    isZeroErrorVerified = false,
+                    isImproved = false,
+                    reason = "Regression: preview verification bridge token invalid or mismatched."
+                )
+            }
+            val newlyIntroducedRuntime = postRuntimeSigs - preRuntimeSigs
+            if (newlyIntroducedRuntime.isNotEmpty()) {
+                return DeltaEvaluation(
+                    preSignatures = preSigs,
+                    postSignatures = postSigs,
+                    isRegression = true,
+                    isZeroErrorVerified = false,
+                    isImproved = false,
+                    reason = "Regression: introduced new runtime error (${newlyIntroducedRuntime.first()})."
+                )
+            }
             if (postVerification.domNodeCount == 0) {
                 return DeltaEvaluation(
                     preSignatures = preSigs,
@@ -152,16 +183,6 @@ object RepairDeltaComparator {
                     isZeroErrorVerified = false,
                     isImproved = false,
                     reason = "Regression: errors increased from ${preSigs.size} to ${postSigs.size}."
-                )
-            }
-            if (newlyIntroduced.isNotEmpty() && postSigs.size >= preSigs.size) {
-                return DeltaEvaluation(
-                    preSignatures = preSigs,
-                    postSignatures = postSigs,
-                    isRegression = true,
-                    isZeroErrorVerified = false,
-                    isImproved = false,
-                    reason = "Regression: introduced new runtime error (${newlyIntroduced.first()})."
                 )
             }
             val canvasBlank = postVerification.canvasCount > 0 && !postVerification.canvasPainted
@@ -216,35 +237,69 @@ class StudioRepairOrchestrator(
         previewVerifier: suspend (CodingProjectEntity, PreviewBundleResult) -> PreviewVerificationResult,
         onProgress: (RepairProgressUpdate) -> Unit
     ): AutonomousRepairReport {
+        workspace.recoverProjectIfInterrupted(project)
         val initialFiles = workspace.readAllProjectFiles(project)
         val isWebProject = "index.html" in initialFiles
         val preValidation = WebCodeValidator.validateProjectFiles(initialFiles)
         val history = workspace.loadDebugHistory(project)
         val checkpoint = workspace.createCheckpoint(project, "Pre-repair: ${task.take(48)}")
 
-        val preErrorCount = preValidation.errors.size +
-            baselineRuntimeErrors.count { it.severity == ConsoleSeverity.ERROR }
+        val preSigs = preValidation.errors.map { "STATIC|${it.fileName}:${it.line ?: -1}|${it.code}" } +
+            baselineRuntimeErrors.filter { it.severity == ConsoleSeverity.ERROR }.map { it.signature }
+        val preErrorCount = preSigs.size
+
+        val taskId = "task_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
+        val maxReadIterations = 6
+        var taskState = PersistentRepairTaskState(
+            taskId = taskId,
+            taskPrompt = task,
+            phase = RepairPipelinePhase.INSPECT,
+            readIterationsUsed = 0,
+            maxReadIterations = maxReadIterations,
+            repairAttemptsUsed = 0,
+            maxRepairAttempts = maxIterations,
+            checkpointId = checkpoint.id,
+            targetErrorSignatures = preSigs
+        )
+        suspend fun saveState(phase: RepairPipelinePhase, resolved: List<String> = taskState.resolvedSignatures, hashes: List<String> = taskState.attemptedPatchHashes) {
+            taskState = taskState.copy(
+                phase = phase,
+                resolvedSignatures = resolved,
+                attemptedPatchHashes = hashes,
+                updatedAt = System.currentTimeMillis()
+            )
+            workspace.saveRepairTaskState(project, taskState)
+        }
+        saveState(RepairPipelinePhase.INSPECT)
 
         val systemPrompt = buildToolSystemPrompt(targetPlatformLabel, extraMemoryBlock)
         var executor = StudioToolExecutor(initialFiles)
         val allToolsExecuted = mutableListOf<String>()
+        val failedPatchHashes = linkedSetOf<String>()
         var lastModelOutput = ""
         var lastRoundFeedback = ""
         var lastVerification: PreviewVerificationResult? = null
         var bestFiles = initialFiles
         var bestValidation = preValidation
+        var bestRuntimeErrors = baselineRuntimeErrors
         var bestDelta: RepairDeltaComparator.DeltaEvaluation? = null
-        var iterationsRun = 0
+        var repairAttemptsUsed = 0
+        var readIterationsUsed = 0
+        val maxTotalSteps = maxIterations + maxReadIterations
 
         try {
-            for (iteration in 1..maxIterations) {
+            var totalSteps = 0
+            while (repairAttemptsUsed < maxIterations && totalSteps < maxTotalSteps) {
                 currentCoroutineContext().ensureActive()
-                iterationsRun = iteration
+                totalSteps++
 
+                saveState(RepairPipelinePhase.PLAN)
                 val currentFiles = executor.snapshotWorkingFiles()
                 val currentValidation = WebCodeValidator.validateProjectFiles(currentFiles)
                 val currentRuntimeErrors = lastVerification?.runtimeErrors ?: baselineRuntimeErrors
-                val stepPrompt = if (iteration == 1) {
+                val attemptDisplayIdx = (repairAttemptsUsed + 1).coerceAtMost(maxIterations)
+
+                val stepPrompt = if (totalSteps == 1) {
                     buildInitialUserPrompt(
                         projectName = project.name,
                         activeFileName = activeFileName,
@@ -260,7 +315,7 @@ class StudioRepairOrchestrator(
                         projectName = project.name,
                         activeFileName = activeFileName,
                         task = task,
-                        iteration = iteration,
+                        iteration = attemptDisplayIdx,
                         previousFeedback = lastRoundFeedback,
                         allFiles = currentFiles,
                         deduplicatedErrors = currentRuntimeErrors,
@@ -271,14 +326,14 @@ class StudioRepairOrchestrator(
 
                 onProgress(
                     RepairProgressUpdate(
-                        iteration = iteration,
+                        iteration = attemptDisplayIdx,
                         maxIterations = maxIterations,
-                        phaseLabel = "Diagnosing & generating targeted patch ($iteration/$maxIterations)...",
+                        phaseLabel = "Diagnosing & generating targeted patch ($attemptDisplayIdx/$maxIterations)...",
                         toolsExecuted = allToolsExecuted.toList()
                     )
                 )
 
-                // Always keep historyTurns empty so each self-contained iteration fits safely under 4096 KV cache
+                // Always keep historyTurns empty so each self-contained iteration fits safely under the context cap
                 val genResult = inferenceClient.generate(
                     systemInstruction = systemPrompt,
                     historyTurns = emptyList(),
@@ -287,9 +342,9 @@ class StudioRepairOrchestrator(
                     onChunk = { partial ->
                         onProgress(
                             RepairProgressUpdate(
-                                iteration = iteration,
+                                iteration = attemptDisplayIdx,
                                 maxIterations = maxIterations,
-                                phaseLabel = "Streaming AI response ($iteration/$maxIterations)...",
+                                phaseLabel = "Streaming AI response ($attemptDisplayIdx/$maxIterations)...",
                                 streamingText = partial,
                                 toolsExecuted = allToolsExecuted.toList()
                             )
@@ -298,17 +353,19 @@ class StudioRepairOrchestrator(
                 )
 
                 if (genResult.cancelled) {
+                    saveState(RepairPipelinePhase.RECOVER)
                     workspace.rollbackToCheckpoint(project, checkpoint.id)
                     throw CancellationException("Cancelled by user")
                 }
                 if (genResult.error != null && genResult.text.isBlank()) {
+                    saveState(RepairPipelinePhase.FAILED)
                     workspace.rollbackToCheckpoint(project, checkpoint.id)
                     return finalizeReport(
                         project = project,
                         prompt = task,
                         checkpoint = checkpoint,
                         status = RepairOutcomeStatus.BLOCKED_OR_FAILED,
-                        iterationsRun = iteration,
+                        iterationsRun = repairAttemptsUsed.coerceAtLeast(1),
                         toolsExecuted = allToolsExecuted,
                         modifiedFiles = emptySet(),
                         preValidation = preValidation,
@@ -328,12 +385,28 @@ class StudioRepairOrchestrator(
 
                 val parsedCalls = StudioToolParser.parseToolCalls(lastModelOutput)
                 val roundFeedback = StringBuilder()
+                val attemptHashesThisRound = mutableListOf<String>()
                 var requestedFinish = false
                 var editAppliedThisRound = false
+                var mutatingOrFinishSeen = false
 
+                saveState(RepairPipelinePhase.PATCH)
                 if (parsedCalls.isNotEmpty()) {
                     for (call in parsedCalls.take(6)) {
                         currentCoroutineContext().ensureActive()
+                        val isMutating = call.tool in setOf("patch_file", "replace_lines", "write_file", "create_file")
+                        if (isMutating || call.tool == "finish") {
+                            mutatingOrFinishSeen = true
+                        }
+                        if (isMutating) {
+                            val patchHash = hashToolCall(call)
+                            if (patchHash in failedPatchHashes) {
+                                allToolsExecuted.add("${call.tool}(dup_skipped)")
+                                roundFeedback.appendLine("DUPLICATE SKIPPED: Identical patch for '${call.args.optString("name", call.args.optString("file", ""))}' already failed previously. Try a different fix.")
+                                continue
+                            }
+                            attemptHashesThisRound.add(patchHash)
+                        }
                         val outcome = executor.execute(call)
                         allToolsExecuted.add("${call.tool}(${if (outcome.success) "ok" else "err"})")
                         roundFeedback.appendLine("[TOOL ${call.tool}] -> ${outcome.output}")
@@ -345,36 +418,84 @@ class StudioRepairOrchestrator(
                         }
                     }
                 } else {
-                    // Fallback: extract valid markdown code blocks ONLY if they pass filename + syntax validation
+                    mutatingOrFinishSeen = true
                     val bundle = CodeBundleExtractor.extract(lastModelOutput)
-                    if (bundle != null && bundle.files.isNotEmpty()) {
+                    val bundleCompleteAndValid = bundle != null &&
+                        bundle.files.isNotEmpty() &&
+                        !bundle.recoveredFromUnclosedFence &&
+                        WebCodeValidator.isCompleteAndValid(bundle.files)
+                    val abortedReject = genResult.abortedReason != null && !bundleCompleteAndValid
+                    val truncatedReject = bundle != null && bundle.recoveredFromUnclosedFence && !WebCodeValidator.isCompleteAndValid(bundle.files)
+
+                    if (abortedReject || truncatedReject) {
+                        allToolsExecuted.add("reject_incomplete_output")
+                        roundFeedback.appendLine("REJECTED INCOMPLETE/ABORTED OUTPUT: Model stream was truncated/aborted and did not pass independent completeness validation.")
+                    } else if (bundle != null && bundle.files.isNotEmpty()) {
                         for ((fName, fContent) in bundle.files) {
-                            val stageOutcome = executor.execute(
-                                ToolCallRequest(
-                                    tool = "write_file",
-                                    args = org.json.JSONObject().apply {
-                                        put("name", fName)
-                                        put("content", fContent)
-                                    }
-                                )
+                            val synthCall = ToolCallRequest(
+                                tool = "write_file",
+                                args = org.json.JSONObject().apply {
+                                    put("name", fName)
+                                    put("content", fContent)
+                                }
                             )
+                            val pHash = hashToolCall(synthCall)
+                            if (pHash in failedPatchHashes) {
+                                allToolsExecuted.add("fallback_write($fName:dup_skipped)")
+                                roundFeedback.appendLine("DUPLICATE SKIPPED: Same content for '$fName' already failed.")
+                                continue
+                            }
+                            attemptHashesThisRound.add(pHash)
+                            val stageOutcome = executor.execute(synthCall)
                             allToolsExecuted.add("fallback_write($fName:${if (stageOutcome.success) "ok" else "err"})")
                             roundFeedback.appendLine("[EXTRACT $fName] -> ${stageOutcome.output}")
                             if (stageOutcome.success) editAppliedThisRound = true
                         }
                     } else {
-                        roundFeedback.appendLine("No valid tool_call JSON or valid code block detected. Use ```tool_call``` JSON (`read_file`, `patch_file`, `replace_lines`, `run_preview_test`).")
+                        roundFeedback.appendLine("No valid tool_call JSON or valid complete code block detected. Use ```tool_call``` JSON (`read_file`, `patch_file`, `replace_lines`, `run_preview_test`).")
                     }
                 }
 
-                // If working files changed (or finish requested after changes), commit & run live Preview verification!
+                // Separate pure read-only tool turns from actual repair attempts (bounded by maxReadIterations)
+                val isPureReadTurn = parsedCalls.isNotEmpty() &&
+                    !mutatingOrFinishSeen &&
+                    !editAppliedThisRound &&
+                    !requestedFinish &&
+                    readIterationsUsed < maxReadIterations
+
+                if (isPureReadTurn) {
+                    readIterationsUsed++
+                    taskState = taskState.copy(readIterationsUsed = readIterationsUsed)
+                    saveState(RepairPipelinePhase.INSPECT)
+                    lastRoundFeedback = roundFeedback.toString().trim().take(1_800)
+                    continue
+                }
+
+                repairAttemptsUsed++
+                taskState = taskState.copy(repairAttemptsUsed = repairAttemptsUsed)
+
+                // If model output was aborted without an independently validated patch, reject this round cleanly
+                if (genResult.abortedReason != null && parsedCalls.none { it.tool in setOf("patch_file", "replace_lines") && !editAppliedThisRound }) {
+                    val candidateCheck = executor.snapshotWorkingFiles()
+                    if (editAppliedThisRound && !WebCodeValidator.isCompleteAndValid(candidateCheck)) {
+                        executor = StudioToolExecutor(bestFiles)
+                        editAppliedThisRound = false
+                        failedPatchHashes.addAll(attemptHashesThisRound)
+                        saveState(RepairPipelinePhase.RETRY, hashes = failedPatchHashes.toList())
+                        roundFeedback.appendLine("REJECTED ABORTED OUTPUT: Stream hit '${genResult.abortedReason}' and candidate files failed completeness check.")
+                    }
+                }
+
+                saveState(RepairPipelinePhase.VALIDATE)
                 val candidateFiles = executor.snapshotWorkingFiles()
                 val postValidation = WebCodeValidator.validateProjectFiles(candidateFiles)
+                val completenessOk = WebCodeValidator.validateCompleteness(candidateFiles).isEmpty()
 
-                if (editAppliedThisRound && postValidation.isValid) {
+                if (editAppliedThisRound && postValidation.isValid && completenessOk) {
+                    saveState(RepairPipelinePhase.EXECUTE)
                     onProgress(
                         RepairProgressUpdate(
-                            iteration = iteration,
+                            iteration = repairAttemptsUsed,
                             maxIterations = maxIterations,
                             phaseLabel = "Applying patch & running live Preview smoke tests...",
                             streamingText = lastModelOutput,
@@ -382,41 +503,49 @@ class StudioRepairOrchestrator(
                         )
                     )
                     workspace.writeMultipleFiles(project, candidateFiles)
+                    saveState(RepairPipelinePhase.TEST)
                     val verification = if (isWebProject) {
                         val previewBundle = workspace.buildPreviewHtmlWithSourceMap(project, injectDebugBridge = true)
                         previewVerifier(project, previewBundle)
                     } else null
 
+                    saveState(RepairPipelinePhase.COMPARE)
                     lastVerification = verification
                     val delta = RepairDeltaComparator.evaluate(
-                        preValidation = preValidation,
-                        preRuntimeErrors = baselineRuntimeErrors,
+                        preValidation = bestValidation,
+                        preRuntimeErrors = bestRuntimeErrors,
                         postValidation = postValidation,
                         postVerification = verification,
                         isWebProject = isWebProject
                     )
 
                     if (delta.isRegression) {
-                        // Reject regression & rollback!
+                        saveState(RepairPipelinePhase.RECOVER)
+                        failedPatchHashes.addAll(attemptHashesThisRound)
                         workspace.rollbackToCheckpoint(project, checkpoint.id)
                         workspace.writeMultipleFiles(project, bestFiles)
                         executor = StudioToolExecutor(bestFiles)
                         allToolsExecuted.add("rollback_regression")
+                        saveState(RepairPipelinePhase.RETRY, hashes = failedPatchHashes.toList())
                         roundFeedback.appendLine("REGRESSION REJECTED & ROLLED BACK: ${delta.reason}")
                         verification?.runtimeErrors?.take(5)?.forEach { err ->
                             roundFeedback.appendLine("  - (${err.displayLocation}): ${err.message}")
                         }
                     } else {
                         bestFiles = candidateFiles
+                        bestValidation = postValidation
+                        bestRuntimeErrors = verification?.runtimeErrors?.filter { it.severity == ConsoleSeverity.ERROR } ?: emptyList()
                         bestDelta = delta
 
+                        val resolvedNow = (preSigs - delta.postSignatures).toList()
                         if (!isWebProject) {
+                            saveState(RepairPipelinePhase.COMPLETED, resolved = resolvedNow)
                             return finalizeReport(
                                 project = project,
                                 prompt = task,
                                 checkpoint = checkpoint,
                                 status = RepairOutcomeStatus.APPLIED_UNVERIFIED,
-                                iterationsRun = iteration,
+                                iterationsRun = repairAttemptsUsed,
                                 toolsExecuted = allToolsExecuted,
                                 modifiedFiles = executor.modifiedFiles,
                                 preValidation = preValidation,
@@ -430,12 +559,13 @@ class StudioRepairOrchestrator(
                         }
 
                         if (delta.isZeroErrorVerified) {
+                            saveState(RepairPipelinePhase.COMPLETED, resolved = resolvedNow)
                             return finalizeReport(
                                 project = project,
                                 prompt = task,
                                 checkpoint = checkpoint,
                                 status = RepairOutcomeStatus.VERIFIED_FIXED,
-                                iterationsRun = iteration,
+                                iterationsRun = repairAttemptsUsed,
                                 toolsExecuted = allToolsExecuted,
                                 modifiedFiles = executor.modifiedFiles,
                                 preValidation = preValidation,
@@ -448,29 +578,67 @@ class StudioRepairOrchestrator(
                             )
                         }
 
+                        saveState(RepairPipelinePhase.RETRY, resolved = resolvedNow)
                         roundFeedback.appendLine("Preview Verification Result: ${delta.reason}")
                         verification?.runtimeErrors?.take(6)?.forEach { err ->
                             roundFeedback.appendLine("  - Remaining error (${err.displayLocation}): ${err.message}")
                         }
                     }
-                } else if (!postValidation.isValid) {
-                    roundFeedback.appendLine("Static validation blocked apply:\n${postValidation.summaryText()}")
-                    // Keep bestFiles on disk
+                } else if (editAppliedThisRound && !postValidation.isValid && completenessOk &&
+                    !bestValidation.isValid && postValidation.errors.size < bestValidation.errors.size
+                ) {
+                    // Incremental progress: file still has remaining errors, but count strictly dropped without new error kinds!
+                    fun errKey(err: ValidationIssue) = "${err.code}|${err.message.replace(Regex("\\d+"), "#")}"
+                    val bestKeys = bestValidation.errors.map(::errKey).toSet()
+                    val introducedNewStatic = postValidation.errors.any { errKey(it) !in bestKeys }
+                    if (!introducedNewStatic) {
+                        workspace.writeMultipleFiles(project, candidateFiles)
+                        bestFiles = candidateFiles
+                        val prevCount = bestValidation.errors.size
+                        bestValidation = postValidation
+                        bestDelta = RepairDeltaComparator.DeltaEvaluation(
+                            preSignatures = preSigs.toSet(),
+                            postSignatures = postValidation.errors.map { "STATIC|${it.fileName}:${it.line ?: -1}|${it.code}|${it.message}" }.toSet(),
+                            isRegression = false,
+                            isZeroErrorVerified = false,
+                            isImproved = true,
+                            reason = "Incremental static fix: errors reduced from $prevCount to ${postValidation.errors.size}."
+                        )
+                        allToolsExecuted.add("incremental_static_saved($prevCount->${postValidation.errors.size})")
+                        saveState(RepairPipelinePhase.RETRY)
+                        roundFeedback.appendLine("Incremental patch saved: static errors reduced from $prevCount to ${postValidation.errors.size}. Fix the remaining errors next.")
+                    } else {
+                        failedPatchHashes.addAll(attemptHashesThisRound)
+                        workspace.writeMultipleFiles(project, bestFiles)
+                        executor = StudioToolExecutor(bestFiles)
+                        saveState(RepairPipelinePhase.RETRY, hashes = failedPatchHashes.toList())
+                        roundFeedback.appendLine("Static validation blocked apply (introduced new error):\n${postValidation.summaryText()}")
+                    }
+                } else if (!postValidation.isValid || !completenessOk) {
+                    failedPatchHashes.addAll(attemptHashesThisRound)
                     workspace.writeMultipleFiles(project, bestFiles)
                     executor = StudioToolExecutor(bestFiles)
+                    saveState(RepairPipelinePhase.RETRY, hashes = failedPatchHashes.toList())
+                    val reasonText = if (!completenessOk) {
+                        WebCodeValidator.validateCompleteness(candidateFiles).joinToString("\n") { "- ${it.fileName}:${it.line ?: 1}: ${it.message}" }
+                    } else {
+                        postValidation.summaryText()
+                    }
+                    roundFeedback.appendLine("Static validation/completeness blocked apply:\n$reasonText")
                 } else if (requestedFinish) {
                     // Model claimed finished without making any edits — run verification to check truth!
-                    if (isWebProject && preValidation.isValid && baselineRuntimeErrors.none { it.severity == ConsoleSeverity.ERROR }) {
+                    if (isWebProject && bestValidation.isValid && bestRuntimeErrors.none { it.severity == ConsoleSeverity.ERROR }) {
                         val previewBundle = workspace.buildPreviewHtmlWithSourceMap(project, injectDebugBridge = true)
                         val v = previewVerifier(project, previewBundle)
                         lastVerification = v
-                        if (v.passed && v.runtimeErrors.none { it.severity == ConsoleSeverity.ERROR }) {
+                        if (v.passed && v.bridgeTokenValid && v.runtimeErrors.none { it.severity == ConsoleSeverity.ERROR }) {
+                            saveState(RepairPipelinePhase.COMPLETED, resolved = preSigs)
                             return finalizeReport(
                                 project = project,
                                 prompt = task,
                                 checkpoint = checkpoint,
                                 status = RepairOutcomeStatus.VERIFIED_FIXED,
-                                iterationsRun = iteration,
+                                iterationsRun = repairAttemptsUsed,
                                 toolsExecuted = allToolsExecuted,
                                 modifiedFiles = emptySet(),
                                 preValidation = preValidation,
@@ -517,15 +685,19 @@ class StudioRepairOrchestrator(
                 finalStatus == RepairOutcomeStatus.ROLLED_BACK_VALIDATION ||
                 finalStatus == RepairOutcomeStatus.BLOCKED_OR_FAILED
 
+            saveState(
+                if (finalStatus == RepairOutcomeStatus.IMPROVED_PARTIAL) RepairPipelinePhase.COMPLETED else RepairPipelinePhase.FAILED
+            )
+
             val summary = when (finalStatus) {
                 RepairOutcomeStatus.IMPROVED_PARTIAL ->
-                    "Partially improved after $maxIterations iteration(s): ${finalDelta?.reason}"
+                    "Partially improved after $repairAttemptsUsed attempt(s): ${finalDelta?.reason}"
                 RepairOutcomeStatus.ROLLED_BACK_REGRESSION ->
                     "Rolled back to checkpoint ${checkpoint.id}: all attempted patches caused regressions or failed checks."
                 RepairOutcomeStatus.ROLLED_BACK_VALIDATION ->
                     "Rolled back to checkpoint ${checkpoint.id}: validation errors remained unresolved."
                 else ->
-                    "Unable to verify a fix within $maxIterations attempt(s); checkpoint ${checkpoint.id} preserved. Before: $preErrorCount error(s)."
+                    "Unable to verify a fix within $repairAttemptsUsed attempt(s); checkpoint ${checkpoint.id} preserved. Before: $preErrorCount error(s)."
             }
 
             return finalizeReport(
@@ -533,7 +705,7 @@ class StudioRepairOrchestrator(
                 prompt = task,
                 checkpoint = checkpoint,
                 status = finalStatus,
-                iterationsRun = iterationsRun,
+                iterationsRun = repairAttemptsUsed,
                 toolsExecuted = allToolsExecuted,
                 modifiedFiles = if (wasRolledBack) emptySet() else executor.modifiedFiles,
                 preValidation = preValidation,
@@ -548,6 +720,12 @@ class StudioRepairOrchestrator(
             workspace.rollbackToCheckpoint(project, checkpoint.id)
             throw e
         }
+    }
+
+    private fun hashToolCall(call: ToolCallRequest): String {
+        val raw = "${call.tool}|${call.args}"
+        val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }.take(16)
     }
 
     private suspend fun finalizeReport(
@@ -763,6 +941,16 @@ class StudioRepairOrchestrator(
         val initialGenPrompt = "Build this complete $kindLabel now: $gameIdeaPrompt\n" +
             "Label each file header (`index.html:`, `style.css:`, `${if (isWebPage) "app.js" else if (isNativeAnbernic) "main.py" else "game.js"}:`) directly above its fenced code block. Verify all DOM IDs, brackets, parentheses, and quotes match."
 
+        workspace.recoverProjectIfInterrupted(project)
+        workspace.saveRepairTaskState(
+            project,
+            PersistentRepairTaskState(
+                taskId = "build_${System.currentTimeMillis()}",
+                taskPrompt = gameIdeaPrompt,
+                phase = RepairPipelinePhase.PLAN
+            )
+        )
+
         var rawText = ""
         val generatedFiles = linkedMapOf<String, String>()
 
@@ -770,13 +958,13 @@ class StudioRepairOrchestrator(
             val promptForAttempt = if (genAttempt == 1) {
                 initialGenPrompt
             } else {
-                "$initialGenPrompt\n\nIMPORTANT: Your previous reply had no extractable code blocks. Emit ONLY the complete fenced files now (each labeled with its filename right above ```)."
+                "$initialGenPrompt\n\nIMPORTANT: Your previous reply was incomplete or had no valid code blocks. Emit ONLY the complete fenced files now (each labeled with its filename right above ```, no ellipses or stubs)."
             }
             onProgress(
                 RepairProgressUpdate(
                     iteration = 1,
                     maxIterations = 3,
-                    phaseLabel = if (genAttempt == 1) "Generating $kindLabel with Coding Preset..." else "Retrying code bundle extraction..."
+                    phaseLabel = if (genAttempt == 1) "Generating $kindLabel with Coding Preset..." else "Retrying complete code bundle extraction..."
                 )
             )
 
@@ -802,6 +990,14 @@ class StudioRepairOrchestrator(
             }
             if (genResult.error != null && genResult.text.isBlank()) {
                 val emptyVal = ValidationReport(emptyList())
+                workspace.saveRepairTaskState(
+                    project,
+                    PersistentRepairTaskState(
+                        taskId = "build_${System.currentTimeMillis()}",
+                        taskPrompt = gameIdeaPrompt,
+                        phase = RepairPipelinePhase.FAILED
+                    )
+                )
                 return AutonomousRepairReport(
                     outcomeStatus = RepairOutcomeStatus.BLOCKED_OR_FAILED,
                     checkpointId = "",
@@ -820,6 +1016,7 @@ class StudioRepairOrchestrator(
 
             rawText = genResult.text
             generatedFiles.clear()
+            var unclosedRecoveryUsed = false
             val parsedTools = StudioToolParser.parseToolCalls(rawText)
             if (parsedTools.isNotEmpty()) {
                 parsedTools.forEach { call ->
@@ -835,31 +1032,52 @@ class StudioRepairOrchestrator(
                 }
             }
             if (generatedFiles.isEmpty()) {
-                CodeBundleExtractor.extract(rawText)?.files?.forEach { (k, v) ->
-                    if (WebCodeValidator.isValidSafeFileName(k) &&
-                        WebCodeValidator.validateContentMatchesFilename(k, v) == null
-                    ) {
-                        generatedFiles[k] = v
+                val extracted = CodeBundleExtractor.extract(rawText)
+                if (extracted != null) {
+                    unclosedRecoveryUsed = extracted.recoveredFromUnclosedFence
+                    extracted.files.forEach { (k, v) ->
+                        if (WebCodeValidator.isValidSafeFileName(k) &&
+                            WebCodeValidator.validateContentMatchesFilename(k, v) == null
+                        ) {
+                            generatedFiles[k] = v
+                        }
                     }
                 }
             }
-            if (generatedFiles.isNotEmpty()) break
+            val completenessErrors = if (generatedFiles.isNotEmpty()) {
+                WebCodeValidator.validateCompleteness(generatedFiles)
+            } else emptyList()
+            val blockedBecauseIncomplete = (genResult.abortedReason != null || unclosedRecoveryUsed) &&
+                !WebCodeValidator.isCompleteAndValid(generatedFiles)
+            if (generatedFiles.isNotEmpty() && completenessErrors.isEmpty() && !blockedBecauseIncomplete) {
+                break
+            } else {
+                generatedFiles.clear()
+            }
         }
 
         if (generatedFiles.isEmpty()) {
             val emptyVal = ValidationReport(emptyList())
+            workspace.saveRepairTaskState(
+                project,
+                PersistentRepairTaskState(
+                    taskId = "build_${System.currentTimeMillis()}",
+                    taskPrompt = gameIdeaPrompt,
+                    phase = RepairPipelinePhase.FAILED
+                )
+            )
             return AutonomousRepairReport(
                 outcomeStatus = RepairOutcomeStatus.BLOCKED_OR_FAILED,
                 checkpointId = "",
                 iterationsRun = 1,
-                toolsExecuted = listOf("extract(none)"),
+                toolsExecuted = listOf("extract(none_or_incomplete)"),
                 modifiedFiles = emptySet(),
                 preErrorCount = 0,
                 postErrorCount = 0,
                 validationReport = emptyVal,
                 verificationResult = null,
                 finalModelOutput = rawText,
-                summary = "AI response did not contain valid project files after retry. Try a shorter or clearer prompt.",
+                summary = "AI response was incomplete or lacked valid project files after retry. Try a clearer prompt.",
                 rolledBack = false
             )
         }
@@ -914,7 +1132,18 @@ class StudioRepairOrchestrator(
             val bundle = workspace.buildPreviewHtmlWithSourceMap(project, injectDebugBridge = true)
             runtimeVerify = previewVerifier(project, bundle)
             val canvasOk = runtimeVerify.canvasCount == 0 || runtimeVerify.canvasPainted
-            if (runtimeVerify.passed && canvasOk && runtimeVerify.runtimeErrors.none { it.severity == ConsoleSeverity.ERROR }) {
+            if (runtimeVerify.passed && runtimeVerify.bridgeTokenValid && canvasOk &&
+                runtimeVerify.runtimeErrors.none { it.severity == ConsoleSeverity.ERROR }
+            ) {
+                workspace.saveRepairTaskState(
+                    project,
+                    PersistentRepairTaskState(
+                        taskId = "build_${System.currentTimeMillis()}",
+                        taskPrompt = gameIdeaPrompt,
+                        phase = RepairPipelinePhase.COMPLETED,
+                        checkpointId = cp.id
+                    )
+                )
                 return AutonomousRepairReport(
                     outcomeStatus = RepairOutcomeStatus.VERIFIED_FIXED,
                     checkpointId = cp.id,

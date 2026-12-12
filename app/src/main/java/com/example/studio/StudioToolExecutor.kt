@@ -622,7 +622,15 @@ class StudioToolExecutor(
                 if (!WebCodeValidator.isValidSafeFileName(name)) {
                     return ToolExecutionOutcome(call.tool, false, output = "Rejected unsafe or invalid filename '$name'.")
                 }
-                validateAndStage(call.tool, name, content, "Staged full content for $name.")
+                val completenessIssues = WebCodeValidator.validateCompleteness(mapOf(name to content))
+                if (completenessIssues.isNotEmpty()) {
+                    return ToolExecutionOutcome(
+                        tool = call.tool,
+                        success = false,
+                        output = "Rejected incomplete/stub content for '$name': ${completenessIssues.joinToString("; ") { it.message }}"
+                    )
+                }
+                validateAndStage(call.tool, name, content, "Staged full content for $name.", isFullWrite = true)
             }
 
             "validate_project" -> {
@@ -665,7 +673,13 @@ class StudioToolExecutor(
         }
     }
 
-    private fun validateAndStage(tool: String, fileName: String, candidateContent: String, successMsg: String): ToolExecutionOutcome {
+    private fun validateAndStage(
+        tool: String,
+        fileName: String,
+        candidateContent: String,
+        successMsg: String,
+        isFullWrite: Boolean = false
+    ): ToolExecutionOutcome {
         val typeIssue = WebCodeValidator.validateContentMatchesFilename(fileName, candidateContent)
         if (typeIssue != null) {
             return ToolExecutionOutcome(
@@ -675,18 +689,57 @@ class StudioToolExecutor(
             )
         }
 
-        val candidateMap = workingFiles.toMutableMap().apply { put(fileName, candidateContent) }
-        val report = WebCodeValidator.validateProjectFiles(candidateMap)
-        val fileErrors = report.errors.filter { it.fileName == fileName }
-        if (fileErrors.isNotEmpty()) {
-            val detail = fileErrors.joinToString("\n") { err ->
-                val loc = if (err.line != null) "$fileName:${err.line}" else fileName
-                "- $loc (${err.code}): ${err.message}"
-            }
+        // Reject newly introduced truncation/stub placeholders even inside targeted patches
+        val preStubs = workingFiles[fileName]?.let { WebCodeValidator.validateCompleteness(mapOf(fileName to it)) }.orEmpty()
+        val postStubs = WebCodeValidator.validateCompleteness(mapOf(fileName to candidateContent))
+        if (postStubs.size > preStubs.size || (isFullWrite && postStubs.isNotEmpty())) {
             return ToolExecutionOutcome(
                 tool = tool,
                 success = false,
-                output = "Syntax/validation error in '$fileName' — edit NOT staged:\n$detail"
+                output = "Rejected incomplete/stub code in '$fileName': ${postStubs.joinToString("; ") { it.message }}"
+            )
+        }
+
+        val preReport = WebCodeValidator.validateProjectFiles(workingFiles)
+        val preFileErrors = preReport.errors.filter { it.fileName == fileName }
+
+        val candidateMap = workingFiles.toMutableMap().apply { put(fileName, candidateContent) }
+        val postReport = WebCodeValidator.validateProjectFiles(candidateMap)
+        val postFileErrors = postReport.errors.filter { it.fileName == fileName }
+
+        fun normalizedErrKey(err: ValidationIssue): String =
+            "${err.code}|${err.message.replace(Regex("\\d+"), "#")}"
+
+        if (postFileErrors.isNotEmpty()) {
+            val preKeys = preFileErrors.map(::normalizedErrKey).toSet()
+            val introducedNewKind = postFileErrors.any { normalizedErrKey(it) !in preKeys }
+            val incrementalReduced = !isFullWrite &&
+                preFileErrors.isNotEmpty() &&
+                postFileErrors.size < preFileErrors.size &&
+                !introducedNewKind
+
+            if (!incrementalReduced) {
+                val detail = postFileErrors.joinToString("\n") { err ->
+                    val loc = if (err.line != null) "$fileName:${err.line}" else fileName
+                    "- $loc (${err.code}): ${err.message}"
+                }
+                return ToolExecutionOutcome(
+                    tool = tool,
+                    success = false,
+                    output = "Syntax/validation error in '$fileName' — edit NOT staged:\n$detail"
+                )
+            }
+
+            workingFiles[fileName] = candidateContent
+            modifiedFiles.add(fileName)
+            val remainingSummary = postFileErrors.take(4).joinToString("; ") { err ->
+                "${err.fileName}:${err.line ?: "?"} ${err.code}"
+            }
+            return ToolExecutionOutcome(
+                tool = tool,
+                success = true,
+                modifiedFiles = setOf(fileName),
+                output = "$successMsg Incremental progress on '$fileName': static errors ${preFileErrors.size} -> ${postFileErrors.size} (remaining: $remainingSummary)."
             )
         }
 

@@ -327,6 +327,7 @@ fun StudioScreen(
             ) {
                 LivePreviewPane(
                     html = uiState.previewHtml,
+                    verificationToken = uiState.previewVerificationToken,
                     projectFiles = uiState.allProjectFiles,
                     isVisiblePane = isPreviewVisible,
                     reloadNonce = uiState.previewNonce,
@@ -338,7 +339,7 @@ fun StudioScreen(
                     onReload = { viewModel.reloadPreview() },
                     onOpenDebug = { viewModel.setActivePane(StudioPane.AI_DEBUG) },
                     onConsoleLog = { sev, msg, src, line -> viewModel.appendDebugLog(sev, msg, src, line) },
-                    onSmokeTestCompleted = { nonce, json -> viewModel.onPreviewSmokeTestCompleted(nonce, json) }
+                    onSmokeTestCompleted = { nonce, token, json -> viewModel.onPreviewSmokeTestCompleted(nonce, token, json) }
                 )
             }
 
@@ -844,6 +845,7 @@ private fun CodeEditorPane(
 @Composable
 private fun LivePreviewPane(
     html: String,
+    verificationToken: String,
     projectFiles: Map<String, String>,
     isVisiblePane: Boolean,
     reloadNonce: Int,
@@ -855,10 +857,12 @@ private fun LivePreviewPane(
     onReload: () -> Unit,
     onOpenDebug: () -> Unit,
     onConsoleLog: (ConsoleSeverity, String, String, Int?) -> Unit,
-    onSmokeTestCompleted: (Int, String?) -> Unit
+    onSmokeTestCompleted: (Int, String?, String?) -> Unit
 ) {
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    val completedReportNonce = remember { mutableStateOf(-1) }
     val latestNonce by rememberUpdatedState(reloadNonce)
+    val latestToken by rememberUpdatedState(verificationToken)
     val latestProjectFiles by rememberUpdatedState(projectFiles)
     val latestConsoleLog by rememberUpdatedState(onConsoleLog)
     val latestSmokeCompleted by rememberUpdatedState(onSmokeTestCompleted)
@@ -961,6 +965,17 @@ private fun LivePreviewPane(
                                     }
                                     post { latestConsoleLog(sev, message, sourceHint, null) }
                                 }
+
+                                @JavascriptInterface
+                                fun reportVerification(token: String, payloadJson: String) {
+                                    val capturedNonce = latestNonce
+                                    post {
+                                        if (capturedNonce == latestNonce && completedReportNonce.value != capturedNonce) {
+                                            completedReportNonce.value = capturedNonce
+                                            latestSmokeCompleted(capturedNonce, token, payloadJson)
+                                        }
+                                    }
+                                }
                             },
                             "PocketPalDebug"
                         )
@@ -1030,18 +1045,47 @@ private fun LivePreviewPane(
                             override fun onPageFinished(view: WebView, url: String?) {
                                 super.onPageFinished(view, url)
                                 val scheduledNonce = latestNonce
-                                view.postDelayed(
-                                    {
-                                        if (scheduledNonce == latestNonce) {
-                                            view.evaluateJavascript(
-                                                "(window.__pocketpalCheckStateNow ? window.__pocketpalCheckStateNow() : null);"
-                                            ) { raw ->
-                                                latestSmokeCompleted(scheduledNonce, raw)
+                                val scheduledToken = latestToken
+                                if (scheduledToken.isNotBlank()) {
+                                    view.postDelayed(
+                                        {
+                                            if (scheduledNonce == latestNonce) {
+                                                view.evaluateJavascript(
+                                                    "(function(){ var r = window['__ppRun_$scheduledToken']; if (r && typeof r.run === 'function') { r.run(); return 'started'; } return 'missing'; })();",
+                                                    null
+                                                )
                                             }
-                                        }
-                                    },
-                                    450L
-                                )
+                                        },
+                                        120L
+                                    )
+                                    view.postDelayed(
+                                        {
+                                            if (scheduledNonce == latestNonce && completedReportNonce.value != scheduledNonce) {
+                                                completedReportNonce.value = scheduledNonce
+                                                latestSmokeCompleted(
+                                                    scheduledNonce,
+                                                    "",
+                                                    "{\"readyState\":\"bridge_missing\",\"domNodeCount\":0}"
+                                                )
+                                            }
+                                        },
+                                        1700L
+                                    )
+                                } else {
+                                    view.postDelayed(
+                                        {
+                                            if (scheduledNonce == latestNonce && completedReportNonce.value != scheduledNonce) {
+                                                view.evaluateJavascript(
+                                                    "(function(){ return JSON.stringify({ readyState: document.readyState, domNodeCount: document.body ? document.body.querySelectorAll('*').length : 0, canvasCount: 0, nonZeroCanvasCount: 0, context2dOk: true, canvasPainted: true, frameTickOk: true }); })();"
+                                                ) { raw ->
+                                                    completedReportNonce.value = scheduledNonce
+                                                    latestSmokeCompleted(scheduledNonce, "", raw)
+                                                }
+                                            }
+                                        },
+                                        250L
+                                    )
+                                }
                             }
                         }
                     }

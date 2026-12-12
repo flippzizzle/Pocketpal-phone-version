@@ -2,8 +2,16 @@ package com.example
 
 import android.content.Context
 import androidx.room.Room
+import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.sqlite.db.SupportSQLiteOpenHelper
+import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
+import com.example.ai.ChecksumStatus
+import com.example.ai.ModelManager
+import com.example.backup.BackupIntegrityException
 import com.example.backup.BackupManager
+import com.example.data.db.CodingProjectEntity
+import com.example.data.db.ConversationEntity
 import com.example.data.db.MemoryCategory
 import com.example.data.db.PocketPalDatabase
 import com.example.data.memory.LearningActionResult
@@ -12,6 +20,7 @@ import com.example.data.memory.MemoryRepository
 import com.example.data.memory.MemoryRetriever
 import com.example.data.prefs.InternetMode
 import com.example.data.prefs.SettingsStore
+import com.example.diagnostics.DiagnosticLogger
 import com.example.research.DocumentIngestor
 import com.example.research.WebResearchResult
 import com.example.research.WebResearchService
@@ -19,6 +28,8 @@ import com.example.studio.CodeBundleExtractor
 import com.example.studio.ProjectTemplate
 import com.example.studio.ProjectWorkspaceManager
 import java.io.ByteArrayInputStream
+import java.io.File
+import java.security.MessageDigest
 import java.util.zip.ZipInputStream
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
@@ -314,5 +325,166 @@ class PocketPalRegressionTest {
         assertTrue(selfContainedHtml.contains("generateDungeon"))
         assertTrue(selfContainedHtml.contains("width=\"640\" height=\"480\""))
         workspace.deleteProject(htmlProj)
+    }
+
+    @Test
+    fun `tampered backup sha256 is rejected before modifying data and full v2 backup restores settings and projects`() = runTest {
+        repo.saveMemory(title = "Capital", content = "Capital of kingdom is Silverbrook.", category = MemoryCategory.TAUGHT_FACT)
+        val settingsStore = SettingsStore(context)
+        settingsStore.updateCompanionName("Nova")
+        val exportedJson = BackupManager(
+            context = context,
+            memoryRepository = repo,
+            chatDao = db.chatDao(),
+            trainingDao = db.trainingDao(),
+            database = db,
+            projectDao = db.projectDao(),
+            settingsStore = settingsStore
+        ).exportFullBackupJson()
+
+        val tamperedJson = exportedJson.replace("Silverbrook", "TamperedCity")
+        val cleanDb = Room.inMemoryDatabaseBuilder(context, PocketPalDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val cleanRepo = MemoryRepository(cleanDb.memoryDao())
+            val cleanBackup = BackupManager(
+                context = context,
+                memoryRepository = cleanRepo,
+                chatDao = cleanDb.chatDao(),
+                trainingDao = cleanDb.trainingDao(),
+                database = cleanDb,
+                projectDao = cleanDb.projectDao(),
+                settingsStore = settingsStore
+            )
+            var integrityRejected = false
+            try {
+                cleanBackup.importBackupFromJsonString(tamperedJson)
+            } catch (_: BackupIntegrityException) {
+                integrityRejected = true
+            }
+            assertTrue("Tampered SHA-256 backup must throw BackupIntegrityException", integrityRejected)
+            assertEquals("Clean DB must remain untouched on checksum rejection", 0, cleanRepo.getActiveMemories().size)
+
+            // Valid full backup restores memories & portable settings cleanly
+            val validSummary = cleanBackup.importBackupFromJsonString(exportedJson)
+            assertTrue(validSummary.checksumVerified)
+            assertTrue(validSummary.restoredSettings)
+            assertEquals(1, validSummary.importedMemories)
+            assertEquals("Nova", settingsStore.settingsFlow.first().companionName)
+        } finally {
+            cleanDb.close()
+        }
+    }
+
+    @Test
+    fun `model manager rejects html payloads and checksum mismatches and accepts valid binary`() = runTest {
+        val manager = ModelManager(context, OkHttpClient())
+        val htmlSpoof = File(manager.modelsDir, "spoof.litertlm")
+        val realPayload = File(manager.modelsDir, "valid_test.litertlm")
+        try {
+            htmlSpoof.writeText("<!DOCTYPE html><html><body>404 Not Found</body></html>")
+            val htmlRes = manager.verifyModelIntegrity(htmlSpoof.absolutePath)
+            assertEquals(ChecksumStatus.INVALID_PAYLOAD, htmlRes.status)
+            assertFalse(htmlRes.isAcceptable)
+
+            val bytes = ByteArray(256) { (it * 7).toByte() }
+            realPayload.writeBytes(bytes)
+            val expectedSha = MessageDigest.getInstance("SHA-256")
+                .digest(bytes)
+                .joinToString("") { "%02x".format(it) }
+
+            val mismatchRes = manager.verifyModelIntegrity(realPayload.absolutePath, "0".repeat(64))
+            assertEquals(ChecksumStatus.MISMATCH, mismatchRes.status)
+            assertFalse(mismatchRes.isAcceptable)
+
+            val matchRes = manager.verifyModelIntegrity(realPayload.absolutePath, expectedSha)
+            assertEquals(ChecksumStatus.VERIFIED_MATCH, matchRes.status)
+            assertTrue(matchRes.isAcceptable)
+        } finally {
+            htmlSpoof.delete()
+            realPayload.delete()
+            File("${realPayload.absolutePath}.sha256").delete()
+        }
+    }
+
+    @Test
+    fun `nondestructive migration 1 to 2 preserves existing memories conversations and projects`() = runTest {
+        val dbName = "migration_test_${System.currentTimeMillis()}.db"
+        val factory = FrameworkSQLiteOpenHelperFactory()
+        val v1Callback = object : SupportSQLiteOpenHelper.Callback(1) {
+            override fun onCreate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS `memories` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `title` TEXT NOT NULL, `content` TEXT NOT NULL, `category` TEXT NOT NULL, `tags` TEXT NOT NULL, `sourceType` TEXT NOT NULL, `verificationStatus` TEXT NOT NULL, `citationUrl` TEXT NOT NULL, `importance` INTEGER NOT NULL, `retrievalCount` INTEGER NOT NULL, `lastAccessedAt` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, `supersededById` INTEGER, `revisionHistoryJson` TEXT NOT NULL, `isPinned` INTEGER NOT NULL)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_memories_category` ON `memories` (`category`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_memories_isPinned` ON `memories` (`isPinned`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_memories_supersededById` ON `memories` (`supersededById`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_memories_updatedAt` ON `memories` (`updatedAt`)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `conversations` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `title` TEXT NOT NULL, `summary` TEXT NOT NULL, `modelId` TEXT NOT NULL, `isPinned` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_conversations_updatedAt` ON `conversations` (`updatedAt`)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `chat_messages` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `conversationId` INTEGER NOT NULL, `role` TEXT NOT NULL, `content` TEXT NOT NULL, `timestamp` INTEGER NOT NULL, `usedMemoryIdsJson` TEXT NOT NULL, `citationsJson` TEXT NOT NULL, `inferenceMode` TEXT NOT NULL, `ttftMs` INTEGER NOT NULL, `tokensPerSec` REAL NOT NULL, `errorMessage` TEXT, FOREIGN KEY(`conversationId`) REFERENCES `conversations`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_chat_messages_conversationId` ON `chat_messages` (`conversationId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_chat_messages_timestamp` ON `chat_messages` (`timestamp`)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `lessons` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `title` TEXT NOT NULL, `subject` TEXT NOT NULL, `information` TEXT NOT NULL, `examples` TEXT NOT NULL, `relatedConcepts` TEXT NOT NULL, `question` TEXT NOT NULL, `expectedAnswer` TEXT NOT NULL, `createdAt` INTEGER NOT NULL)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_lessons_subject` ON `lessons` (`subject`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_lessons_createdAt` ON `lessons` (`createdAt`)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `quiz_attempts` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `lessonId` INTEGER, `question` TEXT NOT NULL, `expectedAnswer` TEXT NOT NULL, `modelAnswer` TEXT NOT NULL, `passedObjective` INTEGER NOT NULL, `evaluationNotes` TEXT NOT NULL, `timestamp` INTEGER NOT NULL)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_quiz_attempts_lessonId` ON `quiz_attempts` (`lessonId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_quiz_attempts_timestamp` ON `quiz_attempts` (`timestamp`)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `coding_projects` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `name` TEXT NOT NULL, `description` TEXT NOT NULL, `templateType` TEXT NOT NULL, `rootDirName` TEXT NOT NULL, `entryFile` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_coding_projects_updatedAt` ON `coding_projects` (`updatedAt`)")
+            }
+            override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+        }
+        val helper = factory.create(
+            SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(dbName)
+                .callback(v1Callback)
+                .build()
+        )
+        helper.writableDatabase.use { v1Db ->
+            v1Db.execSQL("INSERT INTO `memories` (`title`,`content`,`category`,`tags`,`sourceType`,`verificationStatus`,`citationUrl`,`importance`,`retrievalCount`,`lastAccessedAt`,`createdAt`,`updatedAt`,`supersededById`,`revisionHistoryJson`,`isPinned`) VALUES ('V1 Fact','Preserved across migration','TAUGHT_FACT','','USER_SUPPLIED','USER_CONFIRMED','',4,0,0,100,100,NULL,'[]',1)")
+            v1Db.execSQL("INSERT INTO `coding_projects` (`name`,`description`,`templateType`,`rootDirName`,`entryFile`,`createdAt`,`updatedAt`) VALUES ('Legacy Game','Pre-v2 project','ARCADE','legacy_dir','index.html',100,100)")
+        }
+        helper.close()
+
+        val migratedDb = Room.databaseBuilder(context, PocketPalDatabase::class.java, dbName)
+            .addMigrations(*PocketPalDatabase.ALL_MIGRATIONS)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val mems = migratedDb.memoryDao().getAllMemoriesOnce()
+            assertEquals(1, mems.size)
+            assertEquals("Preserved across migration", mems.first().content)
+
+            val projs = migratedDb.projectDao().getProjectsOnce()
+            assertEquals(1, projs.size)
+            assertEquals("Legacy Game", projs.first().name)
+            assertEquals("", projs.first().repairTaskStateJson)
+        } finally {
+            migratedDb.close()
+            context.deleteDatabase(dbName)
+        }
+    }
+
+    @Test
+    fun `diagnostic logger persists fatal crash trace and redacts secrets`() {
+        val logDir = File(context.cacheDir, "diag_test_${System.currentTimeMillis()}")
+        try {
+            val logger = DiagnosticLogger(context, logDir)
+            logger.includeSensitiveLogs = false
+            logger.recordFatalException(
+                "worker-1",
+                IllegalStateException("Crash near sk-secretkey998877665544332211"),
+                stateSummary = "phase=PATCH api_key=myTopSecret1234"
+            )
+            val summary = logger.readCrashSummary()
+            assertNotNull(summary)
+            assertFalse(summary!!.contains("sk-secretkey998877665544332211"))
+            assertFalse(summary.contains("myTopSecret1234"))
+            assertTrue(summary.contains("[REDACTED]"))
+            assertTrue(logger.exportReport("Engine=OK").contains("PocketPal Crash Report"))
+        } finally {
+            logDir.deleteRecursively()
+        }
     }
 }

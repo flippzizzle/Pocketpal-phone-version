@@ -171,8 +171,8 @@ object TokenBudget {
                 }
             }
         }
-        // Account for Gemma BPE fragmentation on syntax + chat template markers
-        return (tokens * 1.18f).toInt() + 24
+        // Account for Gemma BPE fragmentation on syntax without inflating per-line measurements
+        return (tokens * 1.18f).toInt().coerceAtLeast(1)
     }
 
     fun compactTextToTokenLimit(text: String, maxTokens: Int): String {
