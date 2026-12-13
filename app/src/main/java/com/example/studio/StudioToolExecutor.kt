@@ -96,6 +96,32 @@ object StudioContextBuilder {
                     val loc = log.displayLocation.ifBlank { "runtime" }
                     appendLine("- [RUNTIME ${log.severity.name}] $loc$countNote: ${log.message}")
                 }
+
+                // Provide exact unnumbered lines around top error spots so 4B models can copy verbatim SEARCH lines
+                val errorTargets = buildList {
+                    validationReport.errors.forEach { err ->
+                        if (err.fileName in allFiles) add(err.fileName to err.line)
+                    }
+                    deduplicatedErrors.filter { it.severity == ConsoleSeverity.ERROR }.forEach { log ->
+                        if (log.mappedFile in allFiles) add(log.mappedFile to log.mappedLine)
+                    }
+                }.distinct().take(2)
+                if (errorTargets.isNotEmpty()) {
+                    appendLine()
+                    appendLine("EXACT LINES NEAR ERROR (copy verbatim into SEARCH without line numbers):")
+                    errorTargets.forEach { (fName, errLine) ->
+                        val lines = allFiles[fName].orEmpty().lines()
+                        if (lines.isNotEmpty()) {
+                            val center = (errLine ?: lines.size).coerceIn(1, lines.size)
+                            val from = (center - 2).coerceAtLeast(1)
+                            val to = (center + 2).coerceAtMost(lines.size)
+                            appendLine("FILE: $fName")
+                            for (ln in from..to) {
+                                appendLine(lines[ln - 1])
+                            }
+                        }
+                    }
+                }
             }
         }.trim()
 
@@ -255,8 +281,8 @@ object TargetedPatcher {
             return PatchResult.Failure("`search` block cannot be empty for patch_file.")
         }
         val normOriginal = original.replace("\r\n", "\n")
-        val normSearch = search.replace("\r\n", "\n")
-        val normReplace = replace.replace("\r\n", "\n")
+        val normSearch = stripCopiedLineNumbersIfNeeded(normOriginal, search.replace("\r\n", "\n"))
+        val normReplace = stripCopiedLineNumbersIfNeeded(normOriginal, replace.replace("\r\n", "\n"))
 
         // 1. Exact match check
         val exactIndices = findAllOccurrences(normOriginal, normSearch)
@@ -276,35 +302,84 @@ object TargetedPatcher {
             return PatchResult.Failure("Search block had no non-blank lines.")
         }
         val trimmedSearch = searchLines.map { it.trim() }
-        val matchingStarts = mutableListOf<Int>()
-        for (i in 0..(origLines.size - trimmedSearch.size)) {
+        val trimmedMatches = findLineWindowMatches(origLines, trimmedSearch) { origLine, targetLine ->
+            origLine.trim() == targetLine
+        }
+        if (trimmedMatches.size == 1) {
+            return applyMatchedLineWindow(origLines, trimmedMatches.first(), trimmedSearch.size, normReplace, "line-matched")
+        }
+        if (trimmedMatches.size > 1) {
+            return PatchResult.Failure("Line-matched search block was ambiguous (${trimmedMatches.size} matches). Include more context.")
+        }
+
+        // 3. Collapsed internal whitespace match fallback (tolerates single vs double spaces)
+        val collapsedSearch = trimmedSearch.map { collapseHorizontalWs(it) }
+        val collapsedMatches = findLineWindowMatches(origLines, collapsedSearch) { origLine, targetLine ->
+            collapseHorizontalWs(origLine) == targetLine
+        }
+        if (collapsedMatches.size == 1) {
+            return applyMatchedLineWindow(origLines, collapsedMatches.first(), collapsedSearch.size, normReplace, "whitespace-normalized")
+        }
+
+        return PatchResult.Failure("Search block not found in target file. Use read_file or search_files to inspect exact lines first.")
+    }
+
+    private fun stripCopiedLineNumbersIfNeeded(original: String, block: String): String {
+        val numberedLineRegex = Regex("""^\s*\d+:\s?""")
+        val origHasNumbers = original.lines().count { numberedLineRegex.containsMatchIn(it) } >= 2
+        if (origHasNumbers) return block
+
+        val lines = block.lines()
+        val nonBlank = lines.filter { it.isNotBlank() }
+        if (nonBlank.isEmpty()) return block
+        val numberedCount = nonBlank.count { numberedLineRegex.containsMatchIn(it) }
+        val shouldStrip = (numberedCount == nonBlank.size) || (nonBlank.size >= 2 && numberedCount >= 2)
+        if (!shouldStrip) return block
+
+        return lines.joinToString("\n") { line ->
+            if (line.isBlank()) line else line.replaceFirst(numberedLineRegex, "")
+        }
+    }
+
+    private fun collapseHorizontalWs(s: String): String = s.trim().replace(Regex("""[ \t]+"""), " ")
+
+    private fun findLineWindowMatches(
+        origLines: List<String>,
+        targetLines: List<String>,
+        matcher: (String, String) -> Boolean
+    ): List<Int> {
+        if (targetLines.isEmpty() || targetLines.size > origLines.size) return emptyList()
+        val hits = mutableListOf<Int>()
+        for (i in 0..(origLines.size - targetLines.size)) {
             var allMatch = true
-            for (j in trimmedSearch.indices) {
-                if (origLines[i + j].trim() != trimmedSearch[j]) {
+            for (j in targetLines.indices) {
+                if (!matcher(origLines[i + j], targetLines[j])) {
                     allMatch = false
                     break
                 }
             }
-            if (allMatch) matchingStarts.add(i)
+            if (allMatch) hits.add(i)
         }
-        if (matchingStarts.size == 1) {
-            val startIdx = matchingStarts.first()
-            val indent = origLines[startIdx].takeWhile { it == ' ' || it == '\t' }
-            val replacementLines = normReplace.lines().mapIndexed { idx, line ->
-                if (idx == 0 && line.isNotBlank() && !line.startsWith(indent) && !normReplace.startsWith(" ") && !normReplace.startsWith("\t")) {
-                    indent + line
-                } else {
-                    line
-                }
-            }
-            val resultLines = origLines.take(startIdx) + replacementLines + origLines.drop(startIdx + trimmedSearch.size)
-            return PatchResult.Success(resultLines.joinToString("\n"), "Applied line-matched search/replace patch at line ${startIdx + 1}.")
-        }
-        if (matchingStarts.size > 1) {
-            return PatchResult.Failure("Line-matched search block was ambiguous (${matchingStarts.size} matches). Include more context.")
-        }
+        return hits
+    }
 
-        return PatchResult.Failure("Search block not found in target file. Use read_file or search_files to inspect exact lines first.")
+    private fun applyMatchedLineWindow(
+        origLines: List<String>,
+        startIdx: Int,
+        matchedCount: Int,
+        normReplace: String,
+        label: String
+    ): PatchResult.Success {
+        val indent = origLines[startIdx].takeWhile { it == ' ' || it == '\t' }
+        val replacementLines = normReplace.lines().mapIndexed { idx, line ->
+            if (idx == 0 && line.isNotBlank() && !line.startsWith(indent) && !normReplace.startsWith(" ") && !normReplace.startsWith("\t")) {
+                indent + line
+            } else {
+                line
+            }
+        }
+        val resultLines = origLines.take(startIdx) + replacementLines + origLines.drop(startIdx + matchedCount)
+        return PatchResult.Success(resultLines.joinToString("\n"), "Applied $label search/replace patch at line ${startIdx + 1}.")
     }
 
     fun applyReplaceLines(original: String, startLine: Int, endLine: Int, newContent: String): PatchResult {
@@ -315,7 +390,7 @@ object TargetedPatcher {
         val clampedEnd = endLine.coerceAtMost(lines.size)
         val prefix = lines.take(startLine - 1)
         val suffix = lines.drop(clampedEnd)
-        val inserted = newContent.replace("\r\n", "\n").lines()
+        val inserted = stripCopiedLineNumbersIfNeeded(original, newContent.replace("\r\n", "\n")).lines()
         val combined = prefix + inserted + suffix
         return PatchResult.Success(combined.joinToString("\n"), "Replaced lines $startLine..$clampedEnd.")
     }
@@ -335,25 +410,35 @@ object TargetedPatcher {
 
 object StudioToolParser {
 
-    private val fencedJsonRegex = Regex("```(?:tool_call|tool|json)\\s*\\n([\\s\\S]*?)```", RegexOption.IGNORE_CASE)
-    private val patchBlockRegex = Regex(
-        """(?:```(?:patch|diff)?[^\n]*?(?:file\s*=\s*["']?([a-zA-Z0-9._-]+)["']?)?\s*\n|(?:^|\n)[ \t]*(?:#{1,4}\s*|\*\*|FILE:\s*)?`?([a-zA-Z0-9._-]+\.(?:html|htm|css|js|py|sh|c|h|cpp|lua|json|svg|txt|md))`?\*{0,2}:?[ \t]*\n)[ \t]*<<<<<<<\s*SEARCH\s*\n([\s\S]*?)\n[ \t]*=======\s*\n([\s\S]*?)\n[ \t]*>>>>>>>\s*REPLACE(?:\s*```)?""",
-        setOf(RegexOption.IGNORE_CASE)
+    private val fencedJsonRegex = Regex("```(?:tool_call|tool|json)\\s*\\r?\\n([\\s\\S]*?)```", RegexOption.IGNORE_CASE)
+    private val searchReplaceBodyRegex = Regex(
+        """[ \t]*<{4,8}\s*SEARCH[^\n]*\r?\n([\s\S]*?)\r?\n[ \t]*={4,8}[^\n]*\r?\n([\s\S]*?)\r?\n[ \t]*>{4,8}\s*REPLACE""",
+        RegexOption.IGNORE_CASE
+    )
+    private val safeFileNamePattern = Regex(
+        """([a-zA-Z0-9_-]+\.(?:html|htm|css|js|py|sh|c|h|cpp|lua|json|svg|txt|md))""",
+        RegexOption.IGNORE_CASE
     )
     private val xmlPatchRegex = Regex(
         """<patch\s+(?:file|name)=["']([^"']+)["']\s*>\s*<search>([\s\S]*?)</search>\s*<replace>([\s\S]*?)</replace>\s*</patch>""",
         RegexOption.IGNORE_CASE
     )
+    private val xmlFileWriteRegex = Regex(
+        """<file\s+(?:file|name)=["']([^"']+)["']\s*>([\s\S]*?)</file>""",
+        RegexOption.IGNORE_CASE
+    )
+    private val diffFenceRegex = Regex("```diff\\s*\\r?\\n([\\s\\S]*?)```", RegexOption.IGNORE_CASE)
 
     fun parseToolCalls(modelOutput: String): List<ToolCallRequest> {
+        val cleanedOutput = com.example.ai.RepetitionGuard.stripThinkingTags(modelOutput)
         val calls = mutableListOf<ToolCallRequest>()
 
-        // 1. JSON-free SEARCH/REPLACE blocks (highest reliability for local 4B models!)
-        patchBlockRegex.findAll(modelOutput).forEach { m ->
-            val fileName = m.groupValues[1].ifBlank { m.groupValues[2] }.trim()
-            val search = m.groupValues[3]
-            val replace = m.groupValues[4]
-            if (fileName.isNotEmpty() && search.isNotEmpty()) {
+        // 1. Flexible JSON-free SEARCH/REPLACE blocks (handles blank lines, fences, **FILE: x**, or omitted filename)
+        searchReplaceBodyRegex.findAll(cleanedOutput).forEach { m ->
+            val fileName = findPrecedingFileName(cleanedOutput, m.range.first)
+            val search = m.groupValues[1]
+            val replace = m.groupValues[2]
+            if (search.isNotEmpty()) {
                 calls.add(
                     ToolCallRequest(
                         tool = "patch_file",
@@ -366,7 +451,9 @@ object StudioToolParser {
                 )
             }
         }
-        xmlPatchRegex.findAll(modelOutput).forEach { m ->
+
+        // 2. XML <patch> and <file> blocks
+        xmlPatchRegex.findAll(cleanedOutput).forEach { m ->
             val fileName = m.groupValues[1].trim()
             val search = m.groupValues[2].trim('\n', '\r')
             val replace = m.groupValues[3].trim('\n', '\r')
@@ -383,21 +470,43 @@ object StudioToolParser {
                 )
             }
         }
+        xmlFileWriteRegex.findAll(cleanedOutput).forEach { m ->
+            val fileName = m.groupValues[1].trim()
+            val content = m.groupValues[2].trim('\n', '\r')
+            if (fileName.isNotEmpty() && content.isNotBlank()) {
+                calls.add(
+                    ToolCallRequest(
+                        tool = "write_file",
+                        args = JSONObject().apply {
+                            put("name", fileName)
+                            put("content", content)
+                        }
+                    )
+                )
+            }
+        }
 
-        // 2. Parse any fenced json / tool_call blocks (with tolerant sanitization for unescaped newlines/trailing commas)
-        fencedJsonRegex.findAll(modelOutput).forEach { match ->
+        // 3. Standard unified ```diff hunks when no SEARCH/REPLACE block matched inside them
+        if (calls.none { it.tool == "patch_file" }) {
+            diffFenceRegex.findAll(cleanedOutput).forEach { dm ->
+                parseUnifiedDiffBlock(cleanedOutput, dm.range.first, dm.groupValues[1], calls)
+            }
+        }
+
+        // 4. Parse any fenced json / tool_call blocks (with tolerant sanitization for unescaped newlines/trailing commas)
+        fencedJsonRegex.findAll(cleanedOutput).forEach { match ->
             parseJsonPayload(match.groupValues[1].trim(), calls)
         }
         if (calls.isNotEmpty()) return calls
 
-        // 3. Fallback: scan top-level JSON objects containing "tool"
+        // 5. Fallback: scan top-level JSON objects containing "tool"
         var idx = 0
-        while (idx < modelOutput.length) {
-            val braceStart = modelOutput.indexOf('{', startIndex = idx)
+        while (idx < cleanedOutput.length) {
+            val braceStart = cleanedOutput.indexOf('{', startIndex = idx)
             if (braceStart < 0) break
-            val braceEnd = findMatchingBrace(modelOutput, braceStart)
+            val braceEnd = findMatchingBrace(cleanedOutput, braceStart)
             if (braceEnd > braceStart) {
-                val candidate = modelOutput.substring(braceStart, braceEnd + 1)
+                val candidate = cleanedOutput.substring(braceStart, braceEnd + 1)
                 if (candidate.contains("\"tool\"")) {
                     parseJsonPayload(candidate, calls)
                 }
@@ -407,6 +516,85 @@ object StudioToolParser {
             }
         }
         return calls
+    }
+
+    private fun findPrecedingFileName(fullText: String, searchMarkerStart: Int): String {
+        val windowStart = (searchMarkerStart - 360).coerceAtLeast(0)
+        val prefix = fullText.substring(windowStart, searchMarkerStart)
+        val lines = prefix.lines()
+        var inspectedNonFence = 0
+        for (idx in lines.lastIndex downTo 0) {
+            val raw = lines[idx].trim()
+            if (raw.isEmpty()) continue
+            if (raw.startsWith("```")) {
+                safeFileNamePattern.find(raw.removePrefix("```"))?.let { return it.groupValues[1] }
+                continue
+            }
+            if (raw.contains("<<<<<<<") || raw.contains(">>>>>>>")) break
+            inspectedNonFence++
+            safeFileNamePattern.findAll(raw).lastOrNull()?.let { return it.groupValues[1] }
+            if (inspectedNonFence >= 5) break
+        }
+        return ""
+    }
+
+    private fun parseUnifiedDiffBlock(
+        fullText: String,
+        fenceStart: Int,
+        diffBody: String,
+        out: MutableList<ToolCallRequest>
+    ) {
+        var currentFile = findPrecedingFileName(fullText, fenceStart)
+        val searchLines = mutableListOf<String>()
+        val replaceLines = mutableListOf<String>()
+        var inHunk = false
+
+        fun flushHunk() {
+            if (inHunk && searchLines.isNotEmpty()) {
+                val searchText = searchLines.joinToString("\n")
+                val replaceText = replaceLines.joinToString("\n")
+                if (searchText != replaceText && searchText.isNotBlank()) {
+                    out.add(
+                        ToolCallRequest(
+                            tool = "patch_file",
+                            args = JSONObject().apply {
+                                put("name", currentFile)
+                                put("search", searchText)
+                                put("replace", replaceText)
+                            }
+                        )
+                    )
+                }
+            }
+            searchLines.clear()
+            replaceLines.clear()
+        }
+
+        diffBody.lines().forEach { line ->
+            when {
+                line.startsWith("--- ") || line.startsWith("+++ ") -> {
+                    flushHunk()
+                    inHunk = false
+                    safeFileNamePattern.find(line)?.let { currentFile = it.groupValues[1] }
+                }
+                line.startsWith("@@") -> {
+                    flushHunk()
+                    inHunk = true
+                }
+                inHunk && line.startsWith("-") -> {
+                    searchLines.add(line.drop(1))
+                }
+                inHunk && line.startsWith("+") -> {
+                    replaceLines.add(line.drop(1))
+                }
+                inHunk && (line.startsWith(" ") || line.isEmpty()) -> {
+                    val clean = if (line.startsWith(" ")) line.drop(1) else ""
+                    searchLines.add(clean)
+                    replaceLines.add(clean)
+                }
+            }
+        }
+        flushHunk()
     }
 
     private fun parseJsonPayload(raw: String, out: MutableList<ToolCallRequest>) {
@@ -519,7 +707,8 @@ object StudioToolParser {
  * project files, validating filenames, content types, and syntax before accepting any edit.
  */
 class StudioToolExecutor(
-    initialFiles: Map<String, String>
+    initialFiles: Map<String, String>,
+    private val defaultTargetFile: String? = null
 ) {
     private val workingFiles = initialFiles.toMutableMap()
     val modifiedFiles = linkedSetOf<String>()
@@ -529,6 +718,16 @@ class StudioToolExecutor(
     private fun extractFileNameArg(args: JSONObject): String = listOf("name", "file", "filename", "file_path", "path")
         .firstNotNullOfOrNull { key -> args.optString(key, "").trim().takeIf { it.isNotEmpty() } }
         .orEmpty()
+
+    private fun resolveTargetFileForSearch(explicitName: String, search: String): String {
+        if (explicitName.isNotEmpty()) return explicitName
+        val matchingFiles = workingFiles.entries.filter { (_, content) ->
+            TargetedPatcher.applySearchReplace(content, search, search) is TargetedPatcher.PatchResult.Success
+        }.map { it.key }
+        if (matchingFiles.size == 1) return matchingFiles.single()
+        if (defaultTargetFile != null && defaultTargetFile in matchingFiles) return defaultTargetFile
+        return defaultTargetFile?.takeIf { it in workingFiles } ?: ""
+    }
 
     fun execute(call: ToolCallRequest): ToolExecutionOutcome {
         val args = call.args
@@ -582,11 +781,12 @@ class StudioToolExecutor(
             }
 
             "patch_file" -> {
-                val name = extractFileNameArg(args)
+                val explicitName = extractFileNameArg(args)
                 val search = args.optString("search", args.optString("old", args.optString("old_text", "")))
-                val replace = args.optString("replace", args.optString("new", args.optString("new_text", "")))
+                val replace = args.optString("replace", args.optString("new", args.optString("new_text", args.optString("replacement", ""))))
+                val name = resolveTargetFileForSearch(explicitName, search)
                 if (!WebCodeValidator.isValidSafeFileName(name)) {
-                    return ToolExecutionOutcome(call.tool, false, output = "Rejected invalid filename '$name'.")
+                    return ToolExecutionOutcome(call.tool, false, output = "Could not determine target filename for patch (specified: '$explicitName'; available: ${workingFiles.keys.joinToString(", ")}).")
                 }
                 val current = workingFiles[name]
                     ?: return ToolExecutionOutcome(call.tool, false, output = "Cannot patch missing file '$name'.")
@@ -599,7 +799,8 @@ class StudioToolExecutor(
             }
 
             "replace_lines" -> {
-                val name = extractFileNameArg(args)
+                val explicitName = extractFileNameArg(args)
+                val name = explicitName.ifEmpty { defaultTargetFile.orEmpty() }
                 val startLine = args.optInt("startLine", -1)
                 val endLine = args.optInt("endLine", -1)
                 val newContent = args.optString("newContent", args.optString("replace", ""))

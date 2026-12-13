@@ -5,7 +5,7 @@ package com.example.ai
  * and redacts sensitive secrets from exported diagnostic/error logs.
  */
 class RepetitionGuard(
-    private val maxOutputChars: Int = 14_000,
+    private val maxOutputChars: Int = 20_000,
     private val maxRepeatedConsecutiveLines: Int = 4,
     private val ngramLength: Int = 48,
     private val maxNgramOccurrences: Int = 3
@@ -82,6 +82,13 @@ class RepetitionGuard(
             Regex("""(?i)(bearer\s+)[A-Za-z0-9\-_.=]{16,}"""),
             Regex("""(?i)(password|passcode|api[_-]?key|secret[_-]?key)\s*[:=]\s*["']?[^\s"']{4,}["']?""")
         )
+        private val closedThinkingRegex = Regex("""<(?:thought|\|thought\|)>[\s\S]*?</(?:thought|\|thought\|)>""", RegexOption.IGNORE_CASE)
+        private val pipeThoughtRegex = Regex("""<\|thought\|>[\s\S]*?<\|end_of_thought\|>""", RegexOption.IGNORE_CASE)
+
+        fun stripThinkingTags(text: String): String {
+            if (!text.contains("thought>", ignoreCase = true)) return text
+            return closedThinkingRegex.replace(pipeThoughtRegex.replace(text, ""), "").trimStart()
+        }
 
         fun redactSecrets(text: String): String {
             var clean = text
@@ -101,14 +108,17 @@ class RepetitionGuard(
 
 /**
  * Conservative, code-aware token estimator and input-window fitter to prevent
- * LiteRT-LM `Input token ids are too long (>= 4096)` failures on Gemma 4 E4B.
+ * LiteRT-LM `Input token ids are too long (>= 4096)` failures on Gemma 4 E4B
+ * while maximizing available output tokens so full HTML5 code never truncates prematurely.
  */
 object TokenBudget {
     const val DEFAULT_WINDOW_TOKENS = 4_096
-    const val DEFAULT_RESERVED_OUTPUT_TOKENS = 768
+    const val DEFAULT_RESERVED_OUTPUT_TOKENS = 1_280
+    const val CODING_GENERATION_OUTPUT_TOKENS = 2_560
+    const val CODING_REPAIR_OUTPUT_TOKENS = 1_536
     const val DEFAULT_SAFETY_MARGIN_TOKENS = 192
     const val SAFE_MAX_INPUT_TOKENS = 2_300
-    const val STUDIO_CONTEXT_TOKEN_BUDGET = 1_450
+    const val STUDIO_CONTEXT_TOKEN_BUDGET = 1_600
 
     fun computeEffectiveInputLimit(
         contextWindowTokens: Int = DEFAULT_WINDOW_TOKENS,
@@ -116,8 +126,25 @@ object TokenBudget {
         safetyMarginTokens: Int = DEFAULT_SAFETY_MARGIN_TOKENS
     ): Int {
         val window = contextWindowTokens.coerceAtLeast(1024)
-        val outputReserve = reservedOutputTokens.coerceIn(256, window / 2)
+        val outputReserve = reservedOutputTokens.coerceIn(256, (window * 5) / 8)
         return (window - outputReserve - safetyMarginTokens).coerceAtLeast(512)
+    }
+
+    fun computeDynamicOutputBudget(
+        contextWindowTokens: Int,
+        estimatedUsedInputTokens: Int,
+        requestedOutputTokens: Int,
+        useCodingHeadroom: Boolean,
+        safetyMarginTokens: Int = 96
+    ): Int {
+        val window = contextWindowTokens.coerceAtLeast(1024)
+        val remaining = (window - estimatedUsedInputTokens - safetyMarginTokens).coerceAtLeast(384)
+        val desiredFloor = if (useCodingHeadroom) {
+            maxOf(requestedOutputTokens, 2_048)
+        } else {
+            requestedOutputTokens
+        }
+        return desiredFloor.coerceAtMost(minOf(remaining, (window * 3) / 4))
     }
 
     fun isContextOverflowError(message: String?): Boolean {

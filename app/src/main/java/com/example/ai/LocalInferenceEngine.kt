@@ -61,7 +61,7 @@ data class EngineMetrics(
 
 data class GenerationOptions(
     val useCodingPreset: Boolean = false,
-    val maxOutputChars: Int = 14_000,
+    val maxOutputChars: Int = 20_000,
     val reservedOutputTokens: Int = TokenBudget.DEFAULT_RESERVED_OUTPUT_TOKENS,
     val enableRepetitionGuard: Boolean = true
 )
@@ -370,11 +370,27 @@ class LocalInferenceEngine(
             conversation = activeConv
         }
 
+        val usedInputTokens = if (runtimeBaseTokens > 0) {
+            runtimeBaseTokens + TokenBudget.estimateTokens(activeFitted.userPrompt) + 20
+        } else {
+            activeFitted.estimatedInputTokens
+        }
+        val dynamicOutputBudget = if (attemptIndex == 0) {
+            TokenBudget.computeDynamicOutputBudget(
+                contextWindowTokens = modelMaxContextTokens,
+                estimatedUsedInputTokens = usedInputTokens,
+                requestedOutputTokens = maxOutputTokens,
+                useCodingHeadroom = codingPresetActive || options.maxOutputChars >= 20_000
+            )
+        } else {
+            maxOutputTokens.coerceAtMost((modelMaxContextTokens - usedInputTokens - 96).coerceAtLeast(384))
+        }
+
         return try {
             try {
                 activeConv.sendMessageAsync(
                     text = activeFitted.userPrompt,
-                    maxOutputToken = maxOutputTokens
+                    maxOutputToken = dynamicOutputBudget
                 ).collect { chunk ->
                     val piece = chunk.toString()
                     if (piece.isNotEmpty()) {

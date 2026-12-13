@@ -24,6 +24,16 @@ interface StudioInferenceClient {
         useCodingPreset: Boolean,
         onChunk: suspend (String) -> Unit
     ): GenerationResult
+
+    suspend fun generateWithBudget(
+        systemInstruction: String,
+        historyTurns: List<Pair<String, String>>,
+        userPrompt: String,
+        useCodingPreset: Boolean,
+        reservedOutputTokens: Int,
+        maxOutputChars: Int,
+        onChunk: suspend (String) -> Unit
+    ): GenerationResult = generate(systemInstruction, historyTurns, userPrompt, useCodingPreset, onChunk)
 }
 
 class LocalEngineStudioInferenceClient(
@@ -40,6 +50,24 @@ class LocalEngineStudioInferenceClient(
         userPrompt: String,
         useCodingPreset: Boolean,
         onChunk: suspend (String) -> Unit
+    ): GenerationResult = generateWithBudget(
+        systemInstruction = systemInstruction,
+        historyTurns = historyTurns,
+        userPrompt = userPrompt,
+        useCodingPreset = useCodingPreset,
+        reservedOutputTokens = com.example.ai.TokenBudget.CODING_REPAIR_OUTPUT_TOKENS,
+        maxOutputChars = 20_000,
+        onChunk = onChunk
+    )
+
+    override suspend fun generateWithBudget(
+        systemInstruction: String,
+        historyTurns: List<Pair<String, String>>,
+        userPrompt: String,
+        useCodingPreset: Boolean,
+        reservedOutputTokens: Int,
+        maxOutputChars: Int,
+        onChunk: suspend (String) -> Unit
     ): GenerationResult {
         val settings: AppSettings = settingsStore.settingsFlow.first()
         return engine.generateStreaming(
@@ -49,7 +77,8 @@ class LocalEngineStudioInferenceClient(
             settings = settings,
             options = GenerationOptions(
                 useCodingPreset = useCodingPreset,
-                maxOutputChars = 14_000,
+                maxOutputChars = maxOutputChars,
+                reservedOutputTokens = reservedOutputTokens,
                 enableRepetitionGuard = true
             ),
             onChunk = onChunk
@@ -273,7 +302,7 @@ class StudioRepairOrchestrator(
         saveState(RepairPipelinePhase.INSPECT)
 
         val systemPrompt = buildToolSystemPrompt(targetPlatformLabel, extraMemoryBlock)
-        var executor = StudioToolExecutor(initialFiles)
+        var executor = StudioToolExecutor(initialFiles, defaultTargetFile = activeFileName)
         val allToolsExecuted = mutableListOf<String>()
         val failedPatchHashes = linkedSetOf<String>()
         var lastModelOutput = ""
@@ -419,7 +448,7 @@ class StudioRepairOrchestrator(
                     }
                 } else {
                     mutatingOrFinishSeen = true
-                    val bundle = CodeBundleExtractor.extract(lastModelOutput)
+                    val bundle = CodeBundleExtractor.extract(lastModelOutput, preferredExistingFiles = currentFiles)
                     val bundleCompleteAndValid = bundle != null &&
                         bundle.files.isNotEmpty() &&
                         !bundle.recoveredFromUnclosedFence &&
@@ -432,6 +461,16 @@ class StudioRepairOrchestrator(
                         roundFeedback.appendLine("REJECTED INCOMPLETE/ABORTED OUTPUT: Model stream was truncated/aborted and did not pass independent completeness validation.")
                     } else if (bundle != null && bundle.files.isNotEmpty()) {
                         for ((fName, fContent) in bundle.files) {
+                            val existingOriginal = currentFiles[fName]
+                            val looksLikeShortPartialOverwritingLargeFile = existingOriginal != null &&
+                                existingOriginal.length > 350 &&
+                                fContent.length < (existingOriginal.length * 40) / 100 &&
+                                (fName.endsWith(".html", ignoreCase = true) && !fContent.contains("<html", ignoreCase = true))
+                            if (looksLikeShortPartialOverwritingLargeFile) {
+                                allToolsExecuted.add("skip_partial($fName)")
+                                roundFeedback.appendLine("SKIPPED PARTIAL SNIPPET for '$fName': use FILE: $fName + <<<<<<< SEARCH / ======= / >>>>>>> REPLACE instead of partial fenced snippet.")
+                                continue
+                            }
                             val synthCall = ToolCallRequest(
                                 tool = "write_file",
                                 args = org.json.JSONObject().apply {
@@ -452,7 +491,8 @@ class StudioRepairOrchestrator(
                             if (stageOutcome.success) editAppliedThisRound = true
                         }
                     } else {
-                        roundFeedback.appendLine("No valid tool_call JSON or valid complete code block detected. Use ```tool_call``` JSON (`read_file`, `patch_file`, `replace_lines`, `run_preview_test`).")
+                        allToolsExecuted.add("no_tool_parsed")
+                        roundFeedback.appendLine("No valid patch or code block parsed from reply. Emit FILE: <filename> followed by <<<<<<< SEARCH / ======= / >>>>>>> REPLACE.")
                     }
                 }
 
@@ -478,7 +518,7 @@ class StudioRepairOrchestrator(
                 if (genResult.abortedReason != null && parsedCalls.none { it.tool in setOf("patch_file", "replace_lines") && !editAppliedThisRound }) {
                     val candidateCheck = executor.snapshotWorkingFiles()
                     if (editAppliedThisRound && !WebCodeValidator.isCompleteAndValid(candidateCheck)) {
-                        executor = StudioToolExecutor(bestFiles)
+                        executor = StudioToolExecutor(bestFiles, defaultTargetFile = activeFileName)
                         editAppliedThisRound = false
                         failedPatchHashes.addAll(attemptHashesThisRound)
                         saveState(RepairPipelinePhase.RETRY, hashes = failedPatchHashes.toList())
@@ -524,7 +564,7 @@ class StudioRepairOrchestrator(
                         failedPatchHashes.addAll(attemptHashesThisRound)
                         workspace.rollbackToCheckpoint(project, checkpoint.id)
                         workspace.writeMultipleFiles(project, bestFiles)
-                        executor = StudioToolExecutor(bestFiles)
+                        executor = StudioToolExecutor(bestFiles, defaultTargetFile = activeFileName)
                         allToolsExecuted.add("rollback_regression")
                         saveState(RepairPipelinePhase.RETRY, hashes = failedPatchHashes.toList())
                         roundFeedback.appendLine("REGRESSION REJECTED & ROLLED BACK: ${delta.reason}")
@@ -610,14 +650,14 @@ class StudioRepairOrchestrator(
                     } else {
                         failedPatchHashes.addAll(attemptHashesThisRound)
                         workspace.writeMultipleFiles(project, bestFiles)
-                        executor = StudioToolExecutor(bestFiles)
+                        executor = StudioToolExecutor(bestFiles, defaultTargetFile = activeFileName)
                         saveState(RepairPipelinePhase.RETRY, hashes = failedPatchHashes.toList())
                         roundFeedback.appendLine("Static validation blocked apply (introduced new error):\n${postValidation.summaryText()}")
                     }
                 } else if (!postValidation.isValid || !completenessOk) {
                     failedPatchHashes.addAll(attemptHashesThisRound)
                     workspace.writeMultipleFiles(project, bestFiles)
-                    executor = StudioToolExecutor(bestFiles)
+                    executor = StudioToolExecutor(bestFiles, defaultTargetFile = activeFileName)
                     saveState(RepairPipelinePhase.RETRY, hashes = failedPatchHashes.toList())
                     val reasonText = if (!completenessOk) {
                         WebCodeValidator.validateCompleteness(candidateFiles).joinToString("\n") { "- ${it.fileName}:${it.line ?: 1}: ${it.message}" }
@@ -689,15 +729,23 @@ class StudioRepairOrchestrator(
                 if (finalStatus == RepairOutcomeStatus.IMPROVED_PARTIAL) RepairPipelinePhase.COMPLETED else RepairPipelinePhase.FAILED
             )
 
+            val diagReason = lastRoundFeedback
+                .lineSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .take(2)
+                .joinToString(" | ")
+                .take(180)
+            val diagSuffix = if (diagReason.isNotBlank()) " Last reason: $diagReason" else ""
             val summary = when (finalStatus) {
                 RepairOutcomeStatus.IMPROVED_PARTIAL ->
                     "Partially improved after $repairAttemptsUsed attempt(s): ${finalDelta?.reason}"
                 RepairOutcomeStatus.ROLLED_BACK_REGRESSION ->
-                    "Rolled back to checkpoint ${checkpoint.id}: all attempted patches caused regressions or failed checks."
+                    "Rolled back to checkpoint ${checkpoint.id}: all attempted patches caused regressions or failed checks.$diagSuffix"
                 RepairOutcomeStatus.ROLLED_BACK_VALIDATION ->
-                    "Rolled back to checkpoint ${checkpoint.id}: validation errors remained unresolved."
+                    "Rolled back to checkpoint ${checkpoint.id}: validation errors remained unresolved.$diagSuffix"
                 else ->
-                    "Unable to verify a fix within $repairAttemptsUsed attempt(s); checkpoint ${checkpoint.id} preserved. Before: $preErrorCount error(s)."
+                    "Unable to verify a fix within $repairAttemptsUsed attempt(s); checkpoint ${checkpoint.id} preserved. Before: $preErrorCount error(s).$diagSuffix"
             }
 
             return finalizeReport(
@@ -787,26 +835,18 @@ class StudioRepairOrchestrator(
         appendLine("You are PocketPal Coding & Debugging Agent running locally on Android.")
         appendLine("Target Platform: $targetPlatformLabel. Zero external URLs, CDNs, or missing external assets.")
         appendLine()
-        appendLine("PREFERRED TARGETED PATCH FORMAT (JSON-free, zero quote-escaping bugs):")
-        appendLine("FILE: game.js")
+        appendLine("OUTPUT FORMAT — respond directly with ONE or more exact SEARCH/REPLACE blocks (copy lines WITHOUT line-number prefixes):")
+        appendLine("FILE: <exact filename>")
         appendLine("<<<<<<< SEARCH")
-        appendLine("exact existing lines")
+        appendLine("exact existing line(s) from the file")
         appendLine("=======")
-        appendLine("fixed replacement lines")
+        appendLine("fixed replacement line(s)")
         appendLine(">>>>>>> REPLACE")
         appendLine()
-        appendLine("OR emit ```tool_call``` JSON (single object or array) using:")
-        appendLine("- {\"tool\":\"read_file\",\"args\":{\"name\":\"game.js\",\"startLine\":1,\"endLine\":120}}")
-        appendLine("- {\"tool\":\"search_files\",\"args\":{\"query\":\"getElementById\"}}")
-        appendLine("- {\"tool\":\"patch_file\",\"args\":{\"name\":\"game.js\",\"search\":\"exact lines\",\"replace\":\"fixed lines\"}}")
-        appendLine("- {\"tool\":\"replace_lines\",\"args\":{\"name\":\"game.js\",\"startLine\":10,\"endLine\":14,\"newContent\":\"fixed code\"}}")
-        appendLine("- {\"tool\":\"write_file\",\"args\":{\"name\":\"style.css\",\"content\":\"full css\"}}  (only for new files; never mix HTML/CSS/JS across file extensions)")
-        appendLine("- {\"tool\":\"run_preview_test\"}")
-        appendLine("- {\"tool\":\"finish\",\"args\":{\"summary\":\"what changed\",\"claimedFixed\":true}}")
-        appendLine()
-        appendLine("STRICT RULES:")
-        appendLine("- Always patch ONLY the broken lines via SEARCH/REPLACE or `patch_file`/`replace_lines` instead of rewriting whole files.")
-        appendLine("- Never claim fixed without patching; Studio verifies static syntax + live WebView Preview + canvas pixel paint automatically.")
+        appendLine("Alternatively, for small files or JSON callers, you may emit ```tool_call``` JSON (`patch_file`, `replace_lines`, `write_file`, `read_file`, `search_files`) or a complete labeled markdown code block.")
+        appendLine("RULES:")
+        appendLine("- Copy SEARCH lines verbatim WITHOUT `12: ` line-number prefixes (use the EXACT LINES NEAR ERROR snippet when shown).")
+        appendLine("- Fix only the buggy code cleanly; verify every brace, paren, quote, CSS rule, and DOM element ID matches `index.html`.")
         if (memoryBlock.isNotBlank()) {
             appendLine()
             appendLine(memoryBlock)
@@ -968,11 +1008,13 @@ class StudioRepairOrchestrator(
                 )
             )
 
-            val genResult = inferenceClient.generate(
+            val genResult = inferenceClient.generateWithBudget(
                 systemInstruction = systemPrompt,
                 historyTurns = emptyList(),
                 userPrompt = promptForAttempt,
                 useCodingPreset = useCodingPreset,
+                reservedOutputTokens = com.example.ai.TokenBudget.CODING_GENERATION_OUTPUT_TOKENS,
+                maxOutputChars = 24_000,
                 onChunk = { partial ->
                     onProgress(
                         RepairProgressUpdate(
@@ -1082,23 +1124,34 @@ class StudioRepairOrchestrator(
             )
         }
 
-        // Ensure index.html exists for web builds if the model only emitted CSS/JS
+        // Ensure index.html exists cleanly for web builds: promote a lone custom HTML file (e.g. bounce_ball.html) or generate wrapper
         val finalFiles = generatedFiles.toMutableMap()
         if (!isNativeAnbernic && "index.html" !in finalFiles) {
-            val scriptName = listOf("app.js", "game.js").firstOrNull { it in finalFiles }
-                ?: finalFiles.keys.firstOrNull { it.endsWith(".js", ignoreCase = true) }
-            finalFiles["index.html"] = buildString {
-                appendLine("<!DOCTYPE html>")
-                appendLine("<html lang=\"en\"><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no\"><title>${project.name}</title>")
-                if ("style.css" in finalFiles) appendLine("<link rel=\"stylesheet\" href=\"style.css\">")
-                appendLine("</head><body>")
-                if (isWebPage) {
-                    appendLine("<main id=\"app\"></main>")
-                } else {
-                    appendLine("<canvas id=\"game\"></canvas>")
+            val existingHtmlKey = finalFiles.keys.firstOrNull {
+                it.endsWith(".html", ignoreCase = true) || it.endsWith(".htm", ignoreCase = true)
+            }
+            val hasCssOrJs = finalFiles.keys.any {
+                it.endsWith(".css", ignoreCase = true) || it.endsWith(".js", ignoreCase = true)
+            }
+            if (existingHtmlKey != null && !hasCssOrJs) {
+                val htmlBody = finalFiles.remove(existingHtmlKey).orEmpty()
+                finalFiles["index.html"] = htmlBody
+            } else {
+                val scriptName = listOf("app.js", "game.js").firstOrNull { it in finalFiles }
+                    ?: finalFiles.keys.firstOrNull { it.endsWith(".js", ignoreCase = true) }
+                finalFiles["index.html"] = buildString {
+                    appendLine("<!DOCTYPE html>")
+                    appendLine("<html lang=\"en\"><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no\"><title>${project.name}</title>")
+                    if ("style.css" in finalFiles) appendLine("<link rel=\"stylesheet\" href=\"style.css\">")
+                    appendLine("</head><body>")
+                    if (isWebPage) {
+                        appendLine("<main id=\"app\"></main>")
+                    } else {
+                        appendLine("<canvas id=\"game\"></canvas>")
+                    }
+                    if (scriptName != null) appendLine("<script src=\"$scriptName\"></script>")
+                    appendLine("</body></html>")
                 }
-                if (scriptName != null) appendLine("<script src=\"$scriptName\"></script>")
-                appendLine("</body></html>")
             }
         }
 
@@ -1211,29 +1264,39 @@ class GemmaRepairSelfTestRunner(
         val orchestrator = StudioRepairOrchestrator(workspace, inferenceClient)
         val results = mutableListOf<SelfTestScenarioResult>()
 
+        data class SelfTestScenario(
+            val title: String,
+            val taskPrompt: String,
+            val activeFileName: String,
+            val files: Map<String, String>
+        )
+
         val scenarios = listOf(
-            Triple(
-                "Bug 1: JS Syntax Error (Missing Brace)",
-                "Fix the JavaScript syntax error in game.js so the canvas loop renders cleanly.",
-                mapOf(
+            SelfTestScenario(
+                title = "Bug 1: JS Syntax Error (Missing Brace)",
+                taskPrompt = "Fix the JavaScript syntax error in game.js so the canvas loop renders cleanly.",
+                activeFileName = "game.js",
+                files = mapOf(
                     "index.html" to "<!DOCTYPE html><html><head><title>SelfTest 1</title><link rel=\"stylesheet\" href=\"style.css\"></head><body><canvas id=\"game\"></canvas><script src=\"game.js\"></script></body></html>",
                     "style.css" to "body { margin: 0; background: #0f172a; } canvas { width: 100vw; height: 100vh; display: block; }",
                     "game.js" to "const canvas = document.getElementById('game');\nconst ctx = canvas.getContext('2d');\ncanvas.width = 320; canvas.height = 240;\nfunction draw() {\n  ctx.fillStyle = '#38bdf8';\n  ctx.fillRect(20, 20, 40, 40);\n  requestAnimationFrame(draw);\n// Deliberate syntax bug: missing closing brace for draw()\ndraw();"
                 )
             ),
-            Triple(
-                "Bug 2: DOM ID Mismatch (Runtime Null Error)",
-                "Fix the runtime TypeError caused by mismatched canvas ID between index.html and game.js.",
-                mapOf(
+            SelfTestScenario(
+                title = "Bug 2: DOM ID Mismatch (Runtime Null Error)",
+                taskPrompt = "Fix the runtime TypeError caused by mismatched canvas ID between index.html and game.js.",
+                activeFileName = "game.js",
+                files = mapOf(
                     "index.html" to "<!DOCTYPE html><html><head><title>SelfTest 2</title><link rel=\"stylesheet\" href=\"style.css\"></head><body><canvas id=\"playfield\"></canvas><script src=\"game.js\"></script></body></html>",
                     "style.css" to "body { margin: 0; background: #111827; } canvas { width: 100vw; height: 100vh; display: block; }",
                     "game.js" to "const c = document.getElementById('wrongCanvasId');\nconst ctx = c.getContext('2d');\nc.width = 320; c.height = 240;\nctx.fillStyle = '#34d399';\nctx.fillRect(10, 10, 50, 50);"
                 )
             ),
-            Triple(
-                "Bug 3: CSS Unclosed Brace & Collapsed Canvas",
-                "Fix the CSS syntax error in style.css and ensure #game canvas has non-zero dimensions.",
-                mapOf(
+            SelfTestScenario(
+                title = "Bug 3: CSS Unclosed Brace & Collapsed Canvas",
+                taskPrompt = "Fix the CSS syntax error in style.css and ensure #game canvas has non-zero dimensions.",
+                activeFileName = "style.css",
+                files = mapOf(
                     "index.html" to "<!DOCTYPE html><html><head><title>SelfTest 3</title><link rel=\"stylesheet\" href=\"style.css\"></head><body><canvas id=\"game\" width=\"300\" height=\"200\"></canvas><script src=\"game.js\"></script></body></html>",
                     "style.css" to "body { margin: 0; background: #090d1a;\n#game { display: block; width: 0px; height: 0px; }",
                     "game.js" to "const g = document.getElementById('game');\nconst ctx = g.getContext('2d');\nctx.fillStyle = '#fbbf24';\nctx.fillRect(20, 20, 60, 60);"
@@ -1241,19 +1304,19 @@ class GemmaRepairSelfTestRunner(
             )
         )
 
-        for ((title, taskPrompt, files) in scenarios) {
-            onScenarioProgress("Running $title using ${inferenceClient.activeModelLabel()}...")
+        for (scenario in scenarios) {
+            onScenarioProgress("Running ${scenario.title} using ${inferenceClient.activeModelLabel()}...")
             val tempProject = workspace.createProjectFromFiles(
                 name = "SelfTest_${System.currentTimeMillis()}",
-                description = title,
+                description = scenario.title,
                 templateType = "SELF_TEST",
-                files = files
+                files = scenario.files
             )
             try {
                 val report = orchestrator.runAutonomousTask(
                     project = tempProject,
-                    task = taskPrompt,
-                    activeFileName = "game.js",
+                    task = scenario.taskPrompt,
+                    activeFileName = scenario.activeFileName,
                     targetPlatformLabel = "HTML5 Canvas Self-Test",
                     extraMemoryBlock = "",
                     baselineRuntimeErrors = emptyList(),
@@ -1261,12 +1324,12 @@ class GemmaRepairSelfTestRunner(
                     useCodingPreset = useCodingPreset,
                     maxIterations = 3,
                     previewVerifier = previewVerifier,
-                    onProgress = { upd -> onScenarioProgress("$title: ${upd.phaseLabel}") }
+                    onProgress = { upd -> onScenarioProgress("${scenario.title}: ${upd.phaseLabel}") }
                 )
                 results.add(
                     SelfTestScenarioResult(
-                        name = title,
-                        description = taskPrompt,
+                        name = scenario.title,
+                        description = scenario.taskPrompt,
                         passed = report.outcomeStatus == RepairOutcomeStatus.VERIFIED_FIXED,
                         outcomeStatus = report.outcomeStatus,
                         preErrorsCount = report.preErrorCount,

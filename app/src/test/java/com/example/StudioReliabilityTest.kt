@@ -1174,4 +1174,214 @@ Line</h1>", "new": "<h1 id=\"t\">New</h1>",}}
         assertEquals(1, res.overflowRetriesUsed)
         assertEquals(null, res.error)
     }
+
+    @Test
+    fun `dynamic output token headroom exceeds 768 and modern css js validate cleanly without false positives`() {
+        // 1. Dynamic output headroom scales up to available window instead of truncating at 768
+        val genInputCap = TokenBudget.computeEffectiveInputLimit(
+            contextWindowTokens = 4_096,
+            reservedOutputTokens = TokenBudget.CODING_GENERATION_OUTPUT_TOKENS
+        )
+        assertTrue("Expected safe input cap >= 1200, was $genInputCap", genInputCap >= 1_200)
+        val outputBudget = TokenBudget.computeDynamicOutputBudget(
+            contextWindowTokens = 4_096,
+            estimatedUsedInputTokens = 650,
+            requestedOutputTokens = TokenBudget.CODING_GENERATION_OUTPUT_TOKENS,
+            useCodingHeadroom = true
+        )
+        assertTrue("Expected dynamic output headroom >= 2048 tokens, was $outputBudget", outputBudget >= 2_048)
+
+        // 2. Modern CSS (100dvh, clamp, CSS vars, rgba slash, aspect-ratio) & modern JS (numeric separators, empty catch, ??=) pass cleanly
+        val modernFiles = mapOf(
+            "index.html" to "<!DOCTYPE html><html><head><link rel=\"stylesheet\" href=\"style.css\"></head><body><canvas id=\"game\"></canvas><script src=\"game.js\"></script></body></html>",
+            "style.css" to """
+                :root { --accent: #38bdf8; }
+                body { margin: 0; min-height: 100dvh; font-size: clamp(14px, 2vw, 20px); background: rgb(15 23 42 / 0.95); }
+                #game { width: 100%; aspect-ratio: 4 / 3; touch-action: none; }
+            """.trimIndent(),
+            "game.js" to """
+                const c = document.getElementById('game');
+                const maxScore = 1_000_000;
+                let state = null;
+                state ??= { score: 0 };
+                try {
+                  const ctx = c?.getContext('2d');
+                  if (ctx) { ctx.fillRect(0, 0, Math.min(20, maxScore), 20); }
+                } catch {
+                  console.log('fallback');
+                }
+            """.trimIndent()
+        )
+        val report = WebCodeValidator.validateProjectFiles(modernFiles)
+        assertTrue("Modern CSS/JS should validate cleanly, got: ${report.summaryText()}", report.isValid)
+    }
+
+    @Test
+    fun `flexible patch parser strips copied line numbers handles fences and resolves omitted filenames`() {
+        val initialFiles = mapOf(
+            "index.html" to "<!DOCTYPE html><html><head><link rel='stylesheet' href='style.css'></head><body><canvas id='game'></canvas><script src='game.js'></script></body></html>",
+            "style.css" to "body { margin: 0;\n#game { width: 0px; height: 0px; }",
+            "game.js" to "const c = document.getElementById('wrong');\nfunction draw() {\n  const ctx = c.getContext('2d');\n  ctx.fillRect(10, 10, 40, 40);\n// missing brace\ndraw();"
+        )
+
+        // Gemma outputs: thinking tags + bold FILE header + blank line + ```diff fence + copied `N: ` line numbers + omitted filename SEARCH/REPLACE
+        val gemmaOutput = """
+            <|thought|>Let me fix both files carefully.<|/thought|>
+            **FILE: `style.css`**
+
+            ```diff
+            <<<<<<< SEARCH
+            1: body { margin: 0;
+            2: #game { width: 0px; height: 0px; }
+            =======
+            1: body { margin: 0; }
+            2: #game { width: 300px; height: 200px; }
+            >>>>>>> REPLACE
+            ```
+
+            ```diff
+            <<<<<<< SEARCH
+            1: const c = document.getElementById('wrong');
+            =======
+            1: const c = document.getElementById('game');
+            >>>>>>> REPLACE
+            ```
+
+            FILE: game.js
+            ```patch
+            <<<<<<< SEARCH
+            5: // missing brace
+            6: draw();
+            =======
+            }
+            draw();
+            >>>>>>> REPLACE
+            ```
+        """.trimIndent()
+
+        val calls = StudioToolParser.parseToolCalls(gemmaOutput)
+        assertEquals(3, calls.size)
+
+        val exec = StudioToolExecutor(initialFiles, defaultTargetFile = "game.js")
+        calls.forEach { call ->
+            val out = exec.execute(call)
+            assertTrue("Expected patch call to succeed, got: ${out.output}", out.success)
+        }
+        val finalValidation = WebCodeValidator.validateProjectFiles(exec.snapshotWorkingFiles())
+        assertTrue("All files should be valid after patches, got: ${finalValidation.summaryText()}", finalValidation.isValid)
+    }
+
+    @Test
+    fun `extractor prefers fixed shorter code over longer buggy block promotes bounce ball html and passes 3-of-3 self test`() = runTest {
+        // 1. Before (buggy, longer due to comment) vs After (fixed, shorter) + existing game.js hint + ignores diff fence
+        val buggyVsFixedReply = """
+            Here is the current buggy code:
+            ```javascript
+            const c = document.getElementById('game');
+            function draw() {
+              const ctx = c.getContext('2d');
+              ctx.fillRect(10, 10, 40, 40);
+            // Deliberate very long comment explaining why the closing brace is missing right here
+            draw();
+            ```
+
+            Here is the fixed code for the script:
+            ```javascript
+            const c = document.getElementById('game');
+            function draw() {
+              const ctx = c.getContext('2d');
+              ctx.fillRect(10, 10, 40, 40);
+            }
+            draw();
+            ```
+        """.trimIndent()
+
+        val extracted = CodeBundleExtractor.extract(
+            buggyVsFixedReply,
+            preferredExistingFiles = mapOf("index.html" to "<html></html>", "game.js" to "const x = 1;")
+        )
+        assertNotNull(extracted)
+        assertTrue("game.js" in extracted!!.files)
+        assertFalse("Should NOT create app.js when game.js exists", "app.js" in extracted.files)
+        assertTrue("Fixed code with closing brace must replace longer buggy block", WebCodeValidator.validateProjectFiles(extracted.files).isValid)
+
+        // 2. Single custom HTML file like bounce_ball.html is promoted to index.html rather than orphaned
+        val promotedProj = workspace.createProjectFromFiles(
+            name = "Bounce Ball",
+            description = "Single file game",
+            files = mapOf("bounce_ball.html" to "<!DOCTYPE html><html><body><canvas id='game' width='320' height='240'></canvas></body></html>")
+        )
+        val diskNames = workspace.listProjectFiles(promotedProj).map { it.name }
+        assertTrue("index.html" in diskNames)
+        assertFalse("bounce_ball.html" in diskNames)
+        workspace.deleteProject(promotedProj)
+
+        // 3. Full 3-of-3 GemmaRepairSelfTestRunner pass with realistic Gemma formatting
+        val realisticGemmaClient = object : StudioInferenceClient {
+            override fun isReady() = true
+            override fun activeModelLabel() = "Gemma-4-E4B-Realistic"
+            override suspend fun generate(
+                systemInstruction: String,
+                historyTurns: List<Pair<String, String>>,
+                userPrompt: String,
+                useCodingPreset: Boolean,
+                onChunk: suspend (String) -> Unit
+            ): GenerationResult {
+                val reply = when {
+                    userPrompt.contains("Bug 1") || userPrompt.contains("Deliberate syntax bug") -> """
+                        FILE: `game.js`
+                        ```diff
+                        <<<<<<< SEARCH
+                        7:   requestAnimationFrame(draw);
+                        8: // Deliberate syntax bug: missing closing brace for draw()
+                        9: draw();
+                        =======
+                          requestAnimationFrame(draw);
+                        }
+                        draw();
+                        >>>>>>> REPLACE
+                        ```
+                    """.trimIndent()
+                    userPrompt.contains("wrongCanvasId") -> """
+                        <<<<<<< SEARCH
+                        const c = document.getElementById('wrongCanvasId');
+                        =======
+                        const c = document.getElementById('playfield');
+                        >>>>>>> REPLACE
+                    """.trimIndent()
+                    else -> """
+                        ```css
+                        body { margin: 0; background: #090d1a; }
+                        #game { display: block; width: 300px; height: 200px; }
+                        ```
+                    """.trimIndent()
+                }
+                return GenerationResult(text = reply, ttftMs = 9L, tokensPerSec = 55f)
+            }
+        }
+
+        val selfTestResults = GemmaRepairSelfTestRunner(workspace, realisticGemmaClient).runDeliberateBugSuite(
+            useCodingPreset = true,
+            previewVerifier = { proj, _ ->
+                val files = workspace.readAllProjectFiles(proj)
+                val v = WebCodeValidator.validateProjectFiles(files)
+                val css = files["style.css"].orEmpty()
+                val nonZeroCanvas = !css.contains("width: 0px") && !css.contains("height: 0px")
+                PreviewVerificationResult(
+                    readyState = "complete",
+                    domNodeCount = 3,
+                    canvasCount = 1,
+                    nonZeroCanvasCount = if (nonZeroCanvas) 1 else 0,
+                    canvasPainted = v.isValid && nonZeroCanvas,
+                    bridgeTokenValid = true,
+                    passed = v.isValid && nonZeroCanvas
+                )
+            },
+            onScenarioProgress = {}
+        )
+        assertEquals(3, selfTestResults.size)
+        selfTestResults.forEach { res ->
+            assertTrue("Expected scenario '${res.name}' to pass, got: ${res.details}", res.passed)
+        }
+    }
 }

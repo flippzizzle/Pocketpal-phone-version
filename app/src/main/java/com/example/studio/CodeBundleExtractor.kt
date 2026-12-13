@@ -1,5 +1,7 @@
 package com.example.studio
 
+import com.example.ai.RepetitionGuard
+
 data class ExtractedCodeBundle(
     val files: Map<String, String>,
     val isWebProject: Boolean,
@@ -19,15 +21,22 @@ object CodeBundleExtractor {
         """([a-zA-Z0-9_-]+\.(?:html|htm|css|js|py|sh|c|h|cpp|lua|json|svg|txt|md))""",
         RegexOption.IGNORE_CASE
     )
+    private val beforeExampleHintRegex = Regex(
+        """(?i)\b(before|broken|buggy|current(?:\s+buggy)?|original|problematic|failing|old\s+code|error\s+in)\b"""
+    )
 
-    fun extract(markdown: String): ExtractedCodeBundle? {
-        val rawMatches = blockRegex.findAll(markdown).map { match ->
+    fun extract(
+        markdown: String,
+        preferredExistingFiles: Map<String, String> = emptyMap()
+    ): ExtractedCodeBundle? {
+        val cleanedMarkdown = RepetitionGuard.stripThinkingTags(markdown)
+        val rawMatches = blockRegex.findAll(cleanedMarkdown).map { match ->
             Triple(match.range, match.groupValues[1].trim(), match.groupValues[2].trim())
         }.toMutableList()
 
         // Recover an unclosed trailing code fence ONLY as a candidate flagged with recoveredFromUnclosedFence = true
         val lastMatchEnd = rawMatches.lastOrNull()?.first?.last?.plus(1) ?: 0
-        val tail = markdown.substring(lastMatchEnd)
+        val tail = cleanedMarkdown.substring(lastMatchEnd)
         val openFenceInTail = Regex("```([^\\n`]*)\\n([\\s\\S]{40,})$").find(tail)
         var usedUnclosedFence = false
         if (openFenceInTail != null) {
@@ -46,6 +55,7 @@ object CodeBundleExtractor {
         if (rawMatches.isEmpty()) return null
 
         val files = linkedMapOf<String, String>()
+        val previousMarkedBeforeOrInvalid = mutableMapOf<String, Boolean>()
         val rejected = mutableListOf<String>()
         var lastEnd = 0
 
@@ -53,8 +63,12 @@ object CodeBundleExtractor {
             val langToken = fenceInfo.substringBefore(':').substringBefore(' ').trim().lowercase()
             val headerAfterFence = fenceInfo.drop(langToken.length).trim(':', ' ', '\t')
 
-            val contextBefore = markdown.substring(lastEnd, range.first).takeLast(220)
-            if (langToken == "tool_call" || langToken == "tool" || langToken == "patch") {
+            val contextBefore = cleanedMarkdown.substring(lastEnd, range.first).takeLast(360)
+            if (langToken == "tool_call" || langToken == "tool" || langToken == "patch" || langToken == "diff") {
+                lastEnd = range.last + 1
+                continue
+            }
+            if (code.contains("<<<<<<< SEARCH") || code.contains(">>>>>>> REPLACE")) {
                 lastEnd = range.last + 1
                 continue
             }
@@ -68,12 +82,19 @@ object CodeBundleExtractor {
                 continue
             }
 
-            var targetName = inferFileName(langToken, headerAfterFence, contextBefore, code, files)
+            var targetName = inferFileName(
+                lang = langToken,
+                fenceHint = headerAfterFence,
+                contextBefore = contextBefore,
+                code = code,
+                alreadyFound = files,
+                preferredExistingFiles = preferredExistingFiles
+            )
 
             // Validate filename safety & content-type match; auto-correct if contextBefore named the wrong file
             val mismatch = WebCodeValidator.validateContentMatchesFilename(targetName, code)
             if (mismatch != null) {
-                val byContent = inferFileNameFromContentOnly(langToken, code, files)
+                val byContent = inferFileNameFromContentOnly(langToken, code, files, preferredExistingFiles)
                 if (byContent != null && WebCodeValidator.validateContentMatchesFilename(byContent, code) == null) {
                     targetName = byContent
                 } else {
@@ -89,9 +110,33 @@ object CodeBundleExtractor {
                 continue
             }
 
+            val recentHeadingLines = contextBefore.lines()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .takeLast(3)
+                .joinToString(" ")
+            val isBeforeExample = beforeExampleHintRegex.containsMatchIn(recentHeadingLines) &&
+                !recentHeadingLines.contains("fixed", ignoreCase = true) &&
+                !recentHeadingLines.contains("after", ignoreCase = true) &&
+                !recentHeadingLines.contains("updated", ignoreCase = true)
+
+            val candidateHasSyntaxErrors = WebCodeValidator.validateProjectFiles(mapOf(targetName to code))
+                .errors
+                .any { it.fileName == targetName && it.code != "MISSING_DOM_ID" && it.code != "MISSING_CSS_REF" && it.code != "MISSING_JS_REF" }
+
             val existing = files[targetName]
-            if (existing == null || code.length > existing.length) {
+            if (existing == null) {
                 files[targetName] = code
+                previousMarkedBeforeOrInvalid[targetName] = isBeforeExample || candidateHasSyntaxErrors
+            } else if (!isBeforeExample) {
+                val prevWasBad = previousMarkedBeforeOrInvalid[targetName] == true
+                val reasonableSizeForUpdate = code.length >= existing.length ||
+                    (!candidateHasSyntaxErrors && code.length >= (existing.length * 45) / 100) ||
+                    prevWasBad
+                if (reasonableSizeForUpdate) {
+                    files[targetName] = code
+                    previousMarkedBeforeOrInvalid[targetName] = candidateHasSyntaxErrors
+                }
             }
             lastEnd = range.last + 1
         }
@@ -121,7 +166,7 @@ object CodeBundleExtractor {
 
     private fun hasAdjacentFileRef(contextBefore: String, fenceHint: String, code: String, ext: String): Boolean {
         if (fenceHint.lowercase().endsWith(ext)) return true
-        val tailLines = contextBefore.lines().map { it.trim() }.filter { it.isNotEmpty() }.takeLast(2)
+        val tailLines = contextBefore.lines().map { it.trim() }.filter { it.isNotEmpty() }.takeLast(4)
         if (tailLines.any { it.lowercase().contains(ext) }) return true
         val firstCodeLine = code.lineSequence().firstOrNull().orEmpty().lowercase()
         return firstCodeLine.contains(ext)
@@ -132,7 +177,8 @@ object CodeBundleExtractor {
         fenceHint: String,
         contextBefore: String,
         code: String,
-        alreadyFound: Map<String, String>
+        alreadyFound: Map<String, String>,
+        preferredExistingFiles: Map<String, String>
     ): String {
         // 1. Filename embedded directly in fence header (e.g. ```js game.js or ```javascript:levels.js)
         fileNamePattern.find(fenceHint)?.let { return it.groupValues[1] }
@@ -143,39 +189,59 @@ object CodeBundleExtractor {
             fileNamePattern.find(firstLine)?.let { return it.groupValues[1] }
         }
 
-        // 3. Only inspect the last 2 non-empty lines directly preceding the code block
+        // 3. Inspect up to 6 non-empty lines directly preceding the code block
         val immediateContext = contextBefore.lines()
             .map { it.trim() }
             .filter { it.isNotEmpty() }
-            .takeLast(2)
+            .takeLast(6)
             .joinToString("\n")
         val explicitNameMatch = fileNamePattern.findAll(immediateContext).lastOrNull()
         if (explicitNameMatch != null) {
             return explicitNameMatch.groupValues[1]
         }
 
-        return inferFileNameFromContentOnly(lang, code, alreadyFound)
+        return inferFileNameFromContentOnly(lang, code, alreadyFound, preferredExistingFiles)
             ?: if ("index.html" !in alreadyFound) "index.html" else "module_${alreadyFound.size + 1}.txt"
     }
 
     private fun inferFileNameFromContentOnly(
         lang: String,
         code: String,
-        alreadyFound: Map<String, String> = emptyMap()
+        alreadyFound: Map<String, String> = emptyMap(),
+        preferredExistingFiles: Map<String, String> = emptyMap()
     ): String? {
         val lower = code.lowercase()
         val hasCanvasOrGameHints = lower.contains("requestanimationframe") ||
             lower.contains("getcontext('2d')") ||
-            lower.contains("getcontext(\"2d\")")
+            lower.contains("getcontext(\"2d\")") ||
+            lower.contains("fillrect(") ||
+            lower.contains("canvas")
+
+        val existingJsFiles = preferredExistingFiles.keys.filter { it.endsWith(".js", ignoreCase = true) }
+        val existingCssFiles = preferredExistingFiles.keys.filter { it.endsWith(".css", ignoreCase = true) }
+        val existingHtmlFiles = preferredExistingFiles.keys.filter {
+            it.endsWith(".html", ignoreCase = true) || it.endsWith(".htm", ignoreCase = true)
+        }
+
         val defaultJsName = when {
+            existingJsFiles.size == 1 -> existingJsFiles.first()
+            "game.js" in existingJsFiles && hasCanvasOrGameHints -> "game.js"
+            "app.js" in existingJsFiles && !hasCanvasOrGameHints -> "app.js"
             "game.js" !in alreadyFound && hasCanvasOrGameHints -> "game.js"
             "app.js" !in alreadyFound && !hasCanvasOrGameHints -> "app.js"
             "game.js" !in alreadyFound -> "game.js"
             else -> "module_${alreadyFound.size + 1}.js"
         }
+        val defaultCssName = existingCssFiles.firstOrNull() ?: "style.css"
+        val defaultHtmlName = if ("index.html" in existingHtmlFiles || existingHtmlFiles.isEmpty()) {
+            "index.html"
+        } else {
+            existingHtmlFiles.first()
+        }
+
         return when {
-            lang in setOf("html", "htm") || lower.contains("<!doctype") || lower.contains("<html") -> "index.html"
-            lang == "css" -> "style.css"
+            lang in setOf("html", "htm") || lower.contains("<!doctype") || lower.contains("<html") -> defaultHtmlName
+            lang == "css" -> defaultCssName
             lang == "svg" -> if ("icon.svg" !in alreadyFound) "icon.svg" else "graphic_${alreadyFound.size + 1}.svg"
             lang in setOf("js", "javascript") -> defaultJsName
             lang in setOf("sh", "bash", "shell") || code.startsWith("#!/bin/sh") || code.startsWith("#!/bin/bash") -> "launch.sh"
@@ -183,7 +249,7 @@ object CodeBundleExtractor {
             lang in setOf("c", "cpp", "c++") -> if (lang == "c") "main.c" else "main.cpp"
             lang == "lua" -> "main.lua"
             lower.contains("requestanimationframe") || lower.contains("document.getelementbyid") || lower.contains("addeventlistener") || lower.contains("queryselector") -> defaultJsName
-            code.contains("{") && code.contains("}") && !code.contains("function ") && !code.contains("const ") && !code.contains("let ") && !code.contains("=>") -> "style.css"
+            code.contains("{") && code.contains("}") && !code.contains("function ") && !code.contains("const ") && !code.contains("let ") && !code.contains("=>") -> defaultCssName
             else -> null
         }
     }

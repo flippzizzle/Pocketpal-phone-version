@@ -507,7 +507,12 @@ class ChatViewModel(private val app: PocketPalApplication) : ViewModel() {
                 settings = settings,
                 options = GenerationOptions(
                     useCodingPreset = isCodingPrompt && settings.codingPresetEnabled,
-                    maxOutputChars = 14_000,
+                    maxOutputChars = if (isCodingPrompt) 24_000 else 20_000,
+                    reservedOutputTokens = if (isCodingPrompt) {
+                        com.example.ai.TokenBudget.CODING_GENERATION_OUTPUT_TOKENS
+                    } else {
+                        com.example.ai.TokenBudget.DEFAULT_RESERVED_OUTPUT_TOKENS
+                    },
                     enableRepetitionGuard = true
                 ),
                 onChunk = { partial ->
@@ -590,14 +595,20 @@ class ChatViewModel(private val app: PocketPalApplication) : ViewModel() {
                 )
             )
             _uiState.update { it.copy(isGenerating = true, streamingText = "") }
+            val isCodingRegen = isCodingOrGamePrompt(lastUser.content)
             val res = app.inferenceEngine.generateStreaming(
                 systemInstruction = sysPrompt,
                 historyMessages = priorHistory,
                 userPrompt = lastUser.content,
                 settings = settings,
                 options = GenerationOptions(
-                    useCodingPreset = isCodingOrGamePrompt(lastUser.content) && settings.codingPresetEnabled,
-                    maxOutputChars = 14_000,
+                    useCodingPreset = isCodingRegen && settings.codingPresetEnabled,
+                    maxOutputChars = if (isCodingRegen) 24_000 else 20_000,
+                    reservedOutputTokens = if (isCodingRegen) {
+                        com.example.ai.TokenBudget.CODING_GENERATION_OUTPUT_TOKENS
+                    } else {
+                        com.example.ai.TokenBudget.DEFAULT_RESERVED_OUTPUT_TOKENS
+                    },
                     enableRepetitionGuard = true
                 ),
                 onChunk = { partial -> _uiState.update { it.copy(streamingText = partial) } }
@@ -666,7 +677,8 @@ class ChatViewModel(private val app: PocketPalApplication) : ViewModel() {
         val keywords = listOf(
             "html", "javascript", "css", "game", "canvas", "code", "script",
             "python", "pygame", "anbernic", "rg35xxsp", "debug", "bug", "function ",
-            "webpage", "website", "webapp", "web app", "dashboard", "calculator", "svg", "patch"
+            "webpage", "website", "webapp", "web app", "dashboard", "calculator", "svg", "patch",
+            "bounce", "arcade", "platformer", "puzzle", "shooter", "snake", "tetris", "pong"
         )
         return keywords.any { lower.contains(it) }
     }

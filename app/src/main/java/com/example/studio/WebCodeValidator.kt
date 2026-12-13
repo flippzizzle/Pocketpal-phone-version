@@ -555,6 +555,9 @@ object WebCodeValidator {
 
         // Real CSS3 parser pass via SACParserCSS3 (supports CSS3 rules, var(), calc() without CSSOM DOM dependencies)
         if (issues.isEmpty()) {
+            // Preserve exact 1:1 line count while normalizing modern viewport units for CSS3 parser compatibility
+            val cssForSac = css.replace(Regex("""(\d)(?:dv|sv|lv)([hw])""", RegexOption.IGNORE_CASE), "$1v$2")
+            val cssLines = css.lines()
             val parser = SACParserCSS3()
             parser.setErrorHandler(object : ErrorHandler {
                 override fun warning(exception: CSSParseException) = Unit
@@ -570,10 +573,19 @@ object WebCodeValidator {
                 private fun recordCssParseException(ex: CSSParseException) {
                     val msg = ex.message.orEmpty()
                     val lineNum = ex.lineNumber.takeIf { it > 0 }
-                    val lineText = lineNum?.let { css.lines().getOrNull(it - 1) }.orEmpty()
-                    val benignCustomProp = msg.contains("Encountered \"--\"") ||
-                        (lineText.contains("--") && msg.contains("Encountered \"-\""))
-                    if (!benignCustomProp) {
+                    val lineText = lineNum?.let { cssLines.getOrNull(it - 1) }.orEmpty()
+                    val hasEmptyDeclaration = Regex(""":\s*;""").containsMatchIn(lineText)
+                    val benignModernCss = !hasEmptyDeclaration && (
+                        msg.contains("Encountered \"--\"") ||
+                            (lineText.contains("--") && msg.contains("Encountered \"-\"")) ||
+                            lineText.contains("clamp(", ignoreCase = true) ||
+                            lineText.contains("env(", ignoreCase = true) ||
+                            lineText.contains("color-mix(", ignoreCase = true) ||
+                            lineText.contains("oklch(", ignoreCase = true) ||
+                            Regex("""\brgba?\([^,)]+/""").containsMatchIn(lineText) ||
+                            lineText.trimStart().startsWith("@layer", ignoreCase = true)
+                        )
+                    if (!benignModernCss) {
                         issues.add(
                             ValidationIssue(
                                 fileName = fileName,
@@ -587,7 +599,7 @@ object WebCodeValidator {
                 }
             })
             runCatching {
-                parser.parseStyleSheet(InputSource(StringReader(css)))
+                parser.parseStyleSheet(InputSource(StringReader(cssForSac)))
             }.onFailure { err ->
                 issues.add(
                     ValidationIssue(
@@ -858,11 +870,13 @@ object WebCodeValidator {
         if (issues.isEmpty()) {
             val esmModulePattern = Regex("""(?m)^\s*(?:import\s+|export\s+)""")
             val hasModuleSyntax = esmModulePattern.containsMatchIn(js)
-            // Keep Rhino in strict parse-only mode on normalized ES6 (optional chaining ?. and nullish coalescing ?? converted cleanly for ES6 AST check)
             val normalizedForEs6 = js
                 .replace(Regex("""\?\.\["""), "[")
                 .replace("?.", ".")
+                .replace(Regex("""(\|\||&&|\?\?)=+"""), "=")
                 .replace("??", "||")
+                .replace(Regex("""(?<=\d)_(?=\d)"""), "")
+                .replace(Regex("""\bcatch\s*\{"""), "catch (_e) {")
             val parserSource = if (hasModuleSyntax) {
                 // Classic ESM import/export is checked at HTML level; replace leading keywords so Rhino checks the rest of the AST
                 normalizedForEs6

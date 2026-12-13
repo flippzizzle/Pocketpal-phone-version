@@ -529,16 +529,26 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                 )
                 val allContents = workspace.readAllProjectFiles(created)
                 val validation = WebCodeValidator.validateProjectFiles(allContents)
-                openProject(created)
-                _uiState.update {
-                    it.copy(
-                        activePane = if (validation.isValid) StudioPane.PREVIEW else StudioPane.AI_DEBUG,
-                        statusMessage = if (validation.isValid) {
-                            "Created '${created.name}' (${bundle.files.keys.joinToString(", ")})!"
-                        } else {
-                            "Created '${created.name}' with ${validation.errors.size} syntax error(s) — tap Auto-Fix to repair."
-                        }
+                val completeness = WebCodeValidator.validateCompleteness(allContents)
+                val needsAutoRepair = bundle.isWebProject && (
+                    !validation.isValid || completeness.isNotEmpty() || bundle.recoveredFromUnclosedFence
                     )
+                openProject(created)
+                if (needsAutoRepair) {
+                    _uiState.update {
+                        it.copy(
+                            activePane = StudioPane.AI_DEBUG,
+                            statusMessage = "Detected ${validation.errors.size + completeness.size} error(s) in imported code — running AI repair automatically..."
+                        )
+                    }
+                    runAutonomousAiFix("Complete and fix all syntax, truncation, or missing closing tag errors in this project so it runs cleanly in Preview.")
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            activePane = StudioPane.PREVIEW,
+                            statusMessage = "Created '${created.name}' (${allContents.keys.joinToString(", ")})!"
+                        )
+                    }
                 }
             } else {
                 val firstCode = bundle.files.values.firstOrNull() ?: return@launch
@@ -796,11 +806,14 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
             return
         }
         val hasCreateVerb = lower.contains("create ") || lower.contains("build ") || lower.contains("make ") ||
-            lower.contains("generate ") || lower.contains("new game") || lower.contains("new app") || lower.contains("new page")
+            lower.contains("generate ") || lower.contains("write ") || lower.contains("code ") ||
+            lower.contains("design ") || lower.contains("implement ") ||
+            lower.contains("new game") || lower.contains("new app") || lower.contains("new page")
         val hasTargetNoun = lower.contains("game") || lower.contains("html") || lower.contains("webpage") ||
             lower.contains("web page") || lower.contains("website") || lower.contains("web app") ||
             lower.contains("dashboard") || lower.contains("calculator") || lower.contains("app") ||
-            lower.contains("arcade") || lower.contains("rpg") || lower.contains("puzzle")
+            lower.contains("arcade") || lower.contains("rpg") || lower.contains("puzzle") ||
+            lower.contains("canvas") || lower.contains("animation") || lower.contains("simulation")
         if (hasCreateVerb && hasTargetNoun) {
             val inferredCreatePlatform = when {
                 lower.contains("anbernic") || lower.contains("rg35xxsp") -> {

@@ -159,15 +159,26 @@ class ProjectWorkspaceManager(
         }
 
         if (!isNativeAnbernic && "index.html" !in normalizedFiles) {
-            val hasCss = "style.css" in normalizedFiles
-            val hasJs = "game.js" in normalizedFiles
-            normalizedFiles["index.html"] = buildString {
-                appendLine("<!DOCTYPE html>")
-                appendLine("<html lang=\"en\"><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no\"><title>$cleanName</title>")
-                if (hasCss) appendLine("<link rel=\"stylesheet\" href=\"style.css\">")
-                appendLine("</head><body><canvas id=\"game\"></canvas>")
-                if (hasJs) appendLine("<script src=\"game.js\"></script>")
-                appendLine("</body></html>")
+            val existingHtmlKey = normalizedFiles.keys.firstOrNull {
+                it.endsWith(".html", ignoreCase = true) || it.endsWith(".htm", ignoreCase = true)
+            }
+            val hasCssOrJs = normalizedFiles.keys.any {
+                it.endsWith(".css", ignoreCase = true) || it.endsWith(".js", ignoreCase = true)
+            }
+            if (existingHtmlKey != null && !hasCssOrJs) {
+                val htmlBody = normalizedFiles.remove(existingHtmlKey).orEmpty()
+                normalizedFiles["index.html"] = htmlBody
+            } else {
+                val hasCss = "style.css" in normalizedFiles
+                val hasJs = "game.js" in normalizedFiles
+                normalizedFiles["index.html"] = buildString {
+                    appendLine("<!DOCTYPE html>")
+                    appendLine("<html lang=\"en\"><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no\"><title>$cleanName</title>")
+                    if (hasCss) appendLine("<link rel=\"stylesheet\" href=\"style.css\">")
+                    appendLine("</head><body><canvas id=\"game\"></canvas>")
+                    if (hasJs) appendLine("<script src=\"game.js\"></script>")
+                    appendLine("</body></html>")
+                }
             }
         }
 

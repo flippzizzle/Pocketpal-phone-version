@@ -892,6 +892,12 @@ private fun ChatMessageCard(
                         val projectTitle = remember(extractedBundle, precedingUserPrompt) {
                             deriveStudioProjectTitle(extractedBundle, precedingUserPrompt)
                         }
+                        val bundleNeedsRepair = remember(extractedBundle) {
+                            extractedBundle.isWebProject && (
+                                extractedBundle.recoveredFromUnclosedFence ||
+                                    !com.example.studio.WebCodeValidator.isCompleteAndValid(extractedBundle.files)
+                                )
+                        }
                         TextButton(
                             onClick = { onCreateProjectInStudio(projectTitle, extractedBundle) },
                             modifier = Modifier.testTag("build_in_studio_button")
@@ -906,6 +912,8 @@ private fun ChatMessageCard(
                                 when {
                                     extractedBundle.isNativeAnbernicProject ->
                                         "Save RG35XXSP App (${extractedBundle.files.size} files)"
+                                    extractedBundle.isWebProject && bundleNeedsRepair ->
+                                        "Repair & Run in Studio (${extractedBundle.files.size} file${if (extractedBundle.files.size == 1) "" else "s"})"
                                     extractedBundle.isWebProject ->
                                         "Build & Play in Studio (${extractedBundle.files.size} file${if (extractedBundle.files.size == 1) "" else "s"})"
                                     else -> "Open in Studio"
