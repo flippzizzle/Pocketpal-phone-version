@@ -39,6 +39,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -809,7 +810,7 @@ Line</h1>", "new": "<h1 id=\"t\">New</h1>",}}
         assertFalse(jsAstReport.isValid)
         assertTrue(jsAstReport.errors.any { it.fileName == "game.js" && it.code == "JS_SYNTAX_ERROR" })
 
-        // 2. SACParserCSS3 catches broken CSS declarations while accepting :root/var()
+        // 2. Pure-Kotlin CSS validator catches broken CSS declarations while accepting :root/var()
         val badCss = mapOf(
             "index.html" to "<!DOCTYPE html><html><head><link rel='stylesheet' href='style.css'></head><body><div id='a'></div></body></html>",
             "style.css" to ":root { --bg: #111; } body { width: ; }"
@@ -1383,5 +1384,268 @@ Line</h1>", "new": "<h1 id=\"t\">New</h1>",}}
         selfTestResults.forEach { res ->
             assertTrue("Expected scenario '${res.name}' to pass, got: ${res.details}", res.passed)
         }
+    }
+
+    @Test
+    fun `pure kotlin css validator and repetition guard handle complex games without false failures`() {
+        // 1. Modern CSS rules & animations validate cleanly without DOM/SAC desktop dependencies
+        val goodCss = """
+            :root { --bg: #0f172a; --accent: #38bdf8; }
+            @keyframes pulse { 0% { opacity: 0.4; } 100% { opacity: 1; } }
+            @media (max-width: 640px) {
+                #hud { display: grid; gap: clamp(4px, 1.5vw, 12px); color: rgb(255 255 255 / 0.9); }
+            }
+            /* valid comment with colons:ignored */
+            body { margin: 0; min-height: 100dvh; background: var(--bg); }
+        """.trimIndent()
+        val okReport = WebCodeValidator.validateProjectFiles(
+            mapOf(
+                "index.html" to "<!DOCTYPE html><html><head><link rel='stylesheet' href='style.css'></head><body><div id='hud'></div></body></html>",
+                "style.css" to goodCss
+            )
+        )
+        assertTrue("Expected valid modern CSS to pass, got: ${okReport.summaryText()}", okReport.isValid)
+
+        // Broken CSS declarations (missing colon, unclosed comment, empty value) are caught
+        val missingColonReport = WebCodeValidator.validateProjectFiles(
+            mapOf(
+                "index.html" to "<!DOCTYPE html><html><head><link rel='stylesheet' href='style.css'></head><body></body></html>",
+                "style.css" to "body { color red; background: #000; }"
+            )
+        )
+        assertFalse(missingColonReport.isValid)
+        assertTrue(missingColonReport.errors.any { it.code == "CSS_PARSE_ERROR" })
+
+        val unclosedCommentReport = WebCodeValidator.validateProjectFiles(
+            mapOf(
+                "index.html" to "<!DOCTYPE html><html><head><link rel='stylesheet' href='style.css'></head><body></body></html>",
+                "style.css" to "/* unclosed comment\nbody { margin: 0; }"
+            )
+        )
+        assertFalse(unclosedCommentReport.isValid)
+
+        // 2. RepetitionGuard permits repetitive tilemap / drawRect / RTS entity code while still aborting stuck loops
+        val complexValidGame = buildString {
+            appendLine("```js")
+            appendLine("const MAP = [")
+            repeat(12) { row ->
+                appendLine("  [1,0,0,1,0,2,0,1,1,0,0,1], // row $row")
+            }
+            appendLine("];")
+            appendLine("function drawUnits(ctx, units) {")
+            repeat(10) { i ->
+                appendLine("  ctx.fillStyle = '#38bdf8'; ctx.fillRect(${i * 12}, 20, 8, 8);")
+            }
+            appendLine("  ctx.fillStyle = '#facc15'; ctx.fillRect(0, 0, 12, 12);")
+            appendLine("  ctx.fillStyle = '#facc15'; ctx.fillRect(14, 0, 12, 12);")
+            appendLine("  ctx.fillStyle = '#facc15'; ctx.fillRect(28, 0, 12, 12);")
+            appendLine("  ctx.fillStyle = '#facc15'; ctx.fillRect(42, 0, 12, 12);")
+            appendLine("}")
+            appendLine("```")
+        }
+        val validGuard = com.example.ai.RepetitionGuard()
+        val validVerdict = validGuard.check(complexValidGame)
+        assertFalse(
+            "Valid tilemap / canvas drawing code must not false-abort (${validVerdict.reason})",
+            validVerdict.shouldAbort
+        )
+
+        val stuckGuard = com.example.ai.RepetitionGuard()
+        val stuckUnit = "const stuckTokenSequenceRepeatingForeverOnLine = true;\n"
+        val stuckVerdict = stuckGuard.check(stuckUnit.repeat(6))
+        assertTrue("Stuck contiguous repeat must abort cleanly", stuckVerdict.shouldAbort)
+        assertNotNull(stuckVerdict.reason)
+    }
+
+    @Test
+    fun `eof tail context stitching auto continuation and html promotion handle complex cutoffs`() = runTest {
+        // 1. Companion HTML + CSS promotes custom bounce_ball.html -> index.html without leaving duplicate HTML
+        val promotedWithCss = workspace.createProjectFromFiles(
+            name = "Bounce Ball CSS",
+            description = "Custom HTML + CSS",
+            files = mapOf(
+                "bounce_ball.html" to "<!DOCTYPE html><html><head><title>Bounce</title></head><body><canvas id='game' width='320' height='240'></canvas></body></html>",
+                "style.css" to "body { margin: 0; } #game { display: block; }"
+            )
+        )
+        val promotedFiles = workspace.listProjectFiles(promotedWithCss).map { it.name }
+        assertTrue("index.html" in promotedFiles)
+        assertFalse("bounce_ball.html" in promotedFiles)
+        assertTrue("style.css" in promotedFiles)
+        assertTrue(workspace.readFile(promotedWithCss, "index.html").contains("href=\"style.css\""))
+        workspace.deleteProject(promotedWithCss)
+
+        // 2. StudioContextBuilder exposes EOF tail lines when Jsoup reports line=1 on unclosed <script>
+        val longBrokenLines = buildList {
+            add("<!DOCTYPE html><html><body><canvas id='game' width='320' height='240'></canvas><script>")
+            for (i in 1..140) {
+                add("const step$i = $i * 2;")
+            }
+            add("function tick() {")
+            add("  ctx.fillRect(10, 10, 20, 20);")
+            // Missing closing }, </script>, </body></html>
+        }.joinToString("\n")
+        val brokenMap = mapOf("index.html" to longBrokenLines)
+        val brokenReport = WebCodeValidator.validateProjectFiles(brokenMap)
+        val promptCtx = com.example.studio.StudioContextBuilder.buildPromptContext(
+            projectName = "Truncated RTS",
+            activeFileName = "index.html",
+            allFiles = brokenMap,
+            deduplicatedErrors = emptyList(),
+            validationReport = brokenReport,
+            history = null,
+            maxBudgetChars = 4200,
+            maxTokenBudget = 900
+        )
+        assertTrue("Context must show bottom tail lines on EOF truncation", promptCtx.contains("ctx.fillRect(10, 10, 20, 20);"))
+        assertTrue("Context must show EOF truncation guidance note", promptCtx.contains("truncated at EOF", ignoreCase = true))
+
+        // 3. runCreateAndVerifyGame stitches a 2-turn truncated complex Mini-RTS seamlessly into VERIFIED_FIXED
+        val rtsProject = workspace.createProject(
+            name = "Mini RTS",
+            description = "Complex RTS",
+            template = com.example.studio.ProjectTemplate.BLANK
+        )
+        var genTurn = 0
+        val stitchingClient = object : StudioInferenceClient {
+            override fun isReady() = true
+            override fun activeModelLabel() = "MultiTurn-RTS"
+            override suspend fun generate(
+                systemInstruction: String,
+                historyTurns: List<Pair<String, String>>,
+                userPrompt: String,
+                useCodingPreset: Boolean,
+                onChunk: suspend (String) -> Unit
+            ): GenerationResult {
+                genTurn++
+                val text = if (genTurn == 1) {
+                    // Turn 1 cuts off mid-script with unclosed fence & missing closing tags
+                    """
+                    index.html:
+                    ```html
+                    <!DOCTYPE html><html><head><title>Mini RTS</title></head><body><canvas id="game" width="400" height="300"></canvas><script>
+                    const canvas = document.getElementById('game');
+                    const ctx = canvas.getContext('2d');
+                    const units = [{ x: 40, y: 40 }, { x: 80, y: 90 }];
+                    function render() {
+                      ctx.fillStyle = '#0f172a';
+                    """.trimIndent()
+                } else {
+                    // Turn 2 continues (with an accidental repeated line + duplicate opening fence!) and finishes cleanly
+                    """
+                    ```html
+                      ctx.fillStyle = '#0f172a';
+                      ctx.fillRect(0, 0, canvas.width, canvas.height);
+                      ctx.fillStyle = '#38bdf8';
+                      units.forEach(u => ctx.fillRect(u.x, u.y, 12, 12));
+                    }
+                    render();
+                    </script></body></html>
+                    ```
+                    """.trimIndent()
+                }
+                return GenerationResult(text = text, ttftMs = 8L, tokensPerSec = 50f)
+            }
+        }
+        val rtsReport = StudioRepairOrchestrator(workspace, stitchingClient).runCreateAndVerifyGame(
+            project = rtsProject,
+            gameIdeaPrompt = "Build a mini RTS with selectable units on Canvas",
+            targetPlatformLabel = "HTML5 Game",
+            extraMemoryBlock = "",
+            maxContextChars = 8000,
+            useCodingPreset = true,
+            previewVerifier = { p, _ ->
+                val html = workspace.readFile(p, "index.html")
+                val ok = html.contains("units.forEach") && html.contains("</script></body></html>")
+                PreviewVerificationResult(
+                    readyState = "complete",
+                    domNodeCount = 3,
+                    canvasCount = 1,
+                    nonZeroCanvasCount = 1,
+                    canvasPainted = ok,
+                    bridgeTokenValid = true,
+                    passed = ok
+                )
+            },
+            onProgress = {}
+        )
+        assertEquals(RepairOutcomeStatus.VERIFIED_FIXED, rtsReport.outcomeStatus)
+        assertEquals(2, genTurn)
+        val savedRtsHtml = workspace.readFile(rtsProject, "index.html")
+        assertTrue(savedRtsHtml.contains("const units ="))
+        assertTrue(savedRtsHtml.contains("render();"))
+        workspace.deleteProject(rtsProject)
+
+        // 4. runAutonomousTask completes a truncated bounce_ball.html EOF file via tail SEARCH/REPLACE
+        val eofProject = workspace.createProjectFromFiles(
+            name = "Truncated Bounce",
+            description = "EOF repair",
+            files = mapOf(
+                "index.html" to """
+                    <!DOCTYPE html><html><body><canvas id="game" width="320" height="240"></canvas><script>
+                    const canvas = document.getElementById('game');
+                    const ctx = canvas.getContext('2d');
+                    function draw() {
+                      ctx.fillStyle = '#22c55e';
+                      ctx.fillRect(20, 20, 30, 30);
+                """.trimIndent()
+            )
+        )
+        val eofFixClient = object : StudioInferenceClient {
+            override fun isReady() = true
+            override fun activeModelLabel() = "EOF-Patcher"
+            override suspend fun generate(
+                systemInstruction: String,
+                historyTurns: List<Pair<String, String>>,
+                userPrompt: String,
+                useCodingPreset: Boolean,
+                onChunk: suspend (String) -> Unit
+            ): GenerationResult {
+                assertTrue(userPrompt.contains("ctx.fillRect(20, 20, 30, 30);"))
+                return GenerationResult(
+                    text = """
+                    FILE: index.html
+                    <<<<<<< SEARCH
+                      ctx.fillStyle = '#22c55e';
+                      ctx.fillRect(20, 20, 30, 30);
+                    =======
+                      ctx.fillStyle = '#22c55e';
+                      ctx.fillRect(20, 20, 30, 30);
+                    }
+                    draw();
+                    </script></body></html>
+                    >>>>>>> REPLACE
+                    """.trimIndent(),
+                    ttftMs = 6L,
+                    tokensPerSec = 50f
+                )
+            }
+        }
+        val eofReport = StudioRepairOrchestrator(workspace, eofFixClient).runAutonomousTask(
+            project = eofProject,
+            task = "Complete and fix truncated HTML",
+            activeFileName = "index.html",
+            targetPlatformLabel = "HTML5",
+            extraMemoryBlock = "",
+            baselineRuntimeErrors = emptyList(),
+            maxContextChars = 6000,
+            useCodingPreset = true,
+            maxIterations = 2,
+            previewVerifier = { p, _ ->
+                val ok = workspace.readFile(p, "index.html").contains("draw();")
+                PreviewVerificationResult(
+                    readyState = "complete",
+                    domNodeCount = 2,
+                    canvasCount = 1,
+                    nonZeroCanvasCount = 1,
+                    canvasPainted = ok,
+                    bridgeTokenValid = true,
+                    passed = ok
+                )
+            },
+            onProgress = {}
+        )
+        assertEquals(RepairOutcomeStatus.VERIFIED_FIXED, eofReport.outcomeStatus)
+        workspace.deleteProject(eofProject)
     }
 }

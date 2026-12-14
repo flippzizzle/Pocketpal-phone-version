@@ -5,10 +5,10 @@ package com.example.ai
  * and redacts sensitive secrets from exported diagnostic/error logs.
  */
 class RepetitionGuard(
-    private val maxOutputChars: Int = 20_000,
-    private val maxRepeatedConsecutiveLines: Int = 4,
-    private val ngramLength: Int = 48,
-    private val maxNgramOccurrences: Int = 3
+    private val maxOutputChars: Int = 24_000,
+    private val maxRepeatedConsecutiveLines: Int = 8,
+    private val ngramLength: Int = 64,
+    private val maxContiguousTailRepeats: Int = 5
 ) {
     data class GuardVerdict(
         val shouldAbort: Boolean,
@@ -23,14 +23,14 @@ class RepetitionGuard(
             )
         }
 
-        // 1. Consecutive identical non-empty lines check
+        // 1. Consecutive identical non-trivial lines check (ignores short brackets & common 1-word closers)
         val lines = accumulatedText.lines()
         if (lines.size >= maxRepeatedConsecutiveLines) {
             var streak = 1
             var prev = ""
             for (raw in lines.takeLast(32)) {
                 val trimmed = raw.trim()
-                if (trimmed.length < 8) {
+                if (trimmed.length < 14 || trimmed == "</div>" || trimmed == "</li>" || trimmed == "</button>") {
                     streak = 0
                     prev = ""
                     continue
@@ -50,24 +50,28 @@ class RepetitionGuard(
             }
         }
 
-        // 2. Rolling tail n-gram repetition check (catches intra-line token loops)
-        if (accumulatedText.length >= ngramLength * maxNgramOccurrences) {
-            val tail = accumulatedText.takeLast(ngramLength)
-            if (tail.any { !it.isWhitespace() } && tail.trim().length >= ngramLength / 2) {
-                val searchWindow = accumulatedText.takeLast(minOf(accumulatedText.length, 2400))
-                var count = 0
-                var idx = 0
-                while (true) {
-                    val found = searchWindow.indexOf(tail, startIndex = idx)
-                    if (found < 0) break
-                    count++
-                    if (count >= maxNgramOccurrences) {
-                        return GuardVerdict(
-                            shouldAbort = true,
-                            reason = "Repetition loop detected in generated stream."
-                        )
+        // 2. Contiguous back-to-back tail loop check across periods 32..160 chars (catches genuine
+        //    LLM stuck token cycles without false-positiving on tilemaps, RTS units, or canvas loops)
+        if (accumulatedText.length >= 32 * maxContiguousTailRepeats) {
+            val tailWindow = accumulatedText.takeLast(160 * maxContiguousTailRepeats)
+            for (period in 32..160) {
+                if (tailWindow.length < period * maxContiguousTailRepeats) break
+                val unitStart = tailWindow.length - period
+                val nonWs = (unitStart until tailWindow.length).count { !tailWindow[it].isWhitespace() }
+                if (nonWs < period / 3) continue
+                var matchesAll = true
+                for (rep in 1 until maxContiguousTailRepeats) {
+                    val cmpStart = tailWindow.length - period * (rep + 1)
+                    if (!tailWindow.regionMatches(cmpStart, tailWindow, unitStart, period)) {
+                        matchesAll = false
+                        break
                     }
-                    idx = found + ngramLength
+                }
+                if (matchesAll) {
+                    return GuardVerdict(
+                        shouldAbort = true,
+                        reason = "Repetition loop detected in generated stream."
+                    )
                 }
             }
         }

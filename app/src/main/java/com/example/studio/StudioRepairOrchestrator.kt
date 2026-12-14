@@ -462,7 +462,29 @@ class StudioRepairOrchestrator(
                     } else if (bundle != null && bundle.files.isNotEmpty()) {
                         for ((fName, fContent) in bundle.files) {
                             val existingOriginal = currentFiles[fName]
-                            val looksLikeShortPartialOverwritingLargeFile = existingOriginal != null &&
+                            val existingIsTailTruncated = existingOriginal != null &&
+                                currentValidation.errors.any {
+                                    it.fileName == fName && (
+                                        it.code == "UNCLOSED_SCRIPT_TAG" ||
+                                            it.code == "UNCLOSED_STYLE_TAG" ||
+                                            it.code == "INCOMPLETE_HTML_EOF" ||
+                                            it.message.contains("EOF", ignoreCase = true)
+                                        )
+                                }
+                            val looksLikeClosingTail = existingIsTailTruncated &&
+                                fContent.length < existingOriginal.length &&
+                                !fContent.contains("<html", ignoreCase = true) &&
+                                !fContent.contains("<!DOCTYPE", ignoreCase = true) &&
+                                (fContent.contains("</script>", ignoreCase = true) ||
+                                    fContent.contains("</html>", ignoreCase = true) ||
+                                    fContent.trimEnd().endsWith("}"))
+                            val candidateContent = if (looksLikeClosingTail) {
+                                CodeBundleExtractor.stitchContinuation(existingOriginal, fContent)
+                            } else {
+                                fContent
+                            }
+                            val looksLikeShortPartialOverwritingLargeFile = !looksLikeClosingTail &&
+                                existingOriginal != null &&
                                 existingOriginal.length > 350 &&
                                 fContent.length < (existingOriginal.length * 40) / 100 &&
                                 (fName.endsWith(".html", ignoreCase = true) && !fContent.contains("<html", ignoreCase = true))
@@ -475,7 +497,7 @@ class StudioRepairOrchestrator(
                                 tool = "write_file",
                                 args = org.json.JSONObject().apply {
                                     put("name", fName)
-                                    put("content", fContent)
+                                    put("content", candidateContent)
                                 }
                             )
                             val pHash = hashToolCall(synthCall)
@@ -967,6 +989,7 @@ class StudioRepairOrchestrator(
                 }
             }
             appendLine("CRITICAL QUALITY RULES: Complete every function (no `// TODO`, `...`, or ellipsis truncation), balance every brace/paren/quote, and NEVER mix HTML, CSS, and JS in the wrong file.")
+            appendLine("COMPACTNESS FOR COMPLEX APPS: Keep code clean, concise, and modular (~120-240 lines per file, data-driven arrays/loops instead of verbose boilerplate) so the full project finishes cleanly without cutoffs.")
             if (extraMemoryBlock.isNotBlank()) {
                 appendLine()
                 appendLine(extraMemoryBlock.take(500))
@@ -1057,35 +1080,109 @@ class StudioRepairOrchestrator(
             }
 
             rawText = genResult.text
+
+            fun extractCandidateFiles(markdown: String): Pair<Map<String, String>, Boolean> {
+                val map = linkedMapOf<String, String>()
+                var recoveredUnclosed = false
+                val parsedTools = StudioToolParser.parseToolCalls(markdown)
+                if (parsedTools.isNotEmpty()) {
+                    parsedTools.forEach { call ->
+                        if (call.tool == "write_file" || call.tool == "create_file") {
+                            val fName = call.args.optString("name", call.args.optString("file", "")).trim()
+                            val content = call.args.optString("content", "")
+                            if (WebCodeValidator.isValidSafeFileName(fName) && content.isNotBlank() &&
+                                WebCodeValidator.validateContentMatchesFilename(fName, content) == null
+                            ) {
+                                map[fName] = content
+                            }
+                        }
+                    }
+                }
+                if (map.isEmpty()) {
+                    val extracted = CodeBundleExtractor.extract(markdown)
+                    if (extracted != null) {
+                        recoveredUnclosed = extracted.recoveredFromUnclosedFence
+                        extracted.files.forEach { (k, v) ->
+                            if (WebCodeValidator.isValidSafeFileName(k) &&
+                                WebCodeValidator.validateContentMatchesFilename(k, v) == null
+                            ) {
+                                map[k] = v
+                            }
+                        }
+                    }
+                }
+                return map to recoveredUnclosed
+            }
+
             generatedFiles.clear()
-            var unclosedRecoveryUsed = false
-            val parsedTools = StudioToolParser.parseToolCalls(rawText)
-            if (parsedTools.isNotEmpty()) {
-                parsedTools.forEach { call ->
-                    if (call.tool == "write_file" || call.tool == "create_file") {
-                        val fName = call.args.optString("name", call.args.optString("file", "")).trim()
-                        val content = call.args.optString("content", "")
-                        if (WebCodeValidator.isValidSafeFileName(fName) && content.isNotBlank() &&
-                            WebCodeValidator.validateContentMatchesFilename(fName, content) == null
-                        ) {
-                            generatedFiles[fName] = content
-                        }
+            var (extractedMap, unclosedRecoveryUsed) = extractCandidateFiles(rawText)
+            generatedFiles.putAll(extractedMap)
+
+            // Seamless auto-continuation when complex multi-file or long single-file apps hit output token limit
+            var continuationRound = 0
+            while (continuationRound < 2 &&
+                genResult.abortedReason == null &&
+                CodeBundleExtractor.needsContinuation(rawText)
+            ) {
+                continuationRound++
+                val tailAnchor = CodeBundleExtractor.tailAnchorForContinuation(rawText, maxLines = 30)
+                val valErrs = if (generatedFiles.isNotEmpty()) {
+                    WebCodeValidator.validateProjectFiles(generatedFiles).errors
+                } else emptyList()
+                val missingRefs = valErrs
+                    .filter { it.code == "MISSING_JS_REF" || it.code == "MISSING_CSS_REF" }
+                    .map { it.message }
+                val contPrompt = buildString {
+                    appendLine("Goal: $kindLabel — ${gameIdeaPrompt.take(200)}")
+                    if (missingRefs.isNotEmpty()) {
+                        appendLine("Missing linked file(s) still needed: ${missingRefs.joinToString("; ")}")
                     }
+                    appendLine("Your previous output was cut off before finishing. Continue EXACTLY from where it ended (do NOT repeat earlier lines or files; emit ONLY the remaining code and closing tags/fences):")
+                    appendLine(tailAnchor)
+                }
+                onProgress(
+                    RepairProgressUpdate(
+                        iteration = 1,
+                        maxIterations = 3,
+                        phaseLabel = "Continuing & completing code ($continuationRound/2)...",
+                        streamingText = rawText
+                    )
+                )
+                val baseBeforeCont = rawText
+                val contResult = inferenceClient.generateWithBudget(
+                    systemInstruction = "Continue the unfinished code output seamlessly from where it stopped. Output ONLY the remaining code, missing files, and closing tags/fences with zero ellipses or stubs.",
+                    historyTurns = emptyList(),
+                    userPrompt = contPrompt,
+                    useCodingPreset = useCodingPreset,
+                    reservedOutputTokens = com.example.ai.TokenBudget.CODING_GENERATION_OUTPUT_TOKENS,
+                    maxOutputChars = 24_000,
+                    onChunk = { partial ->
+                        onProgress(
+                            RepairProgressUpdate(
+                                iteration = 1,
+                                maxIterations = 3,
+                                phaseLabel = "Completing remaining code ($continuationRound/2)...",
+                                streamingText = CodeBundleExtractor.stitchContinuation(baseBeforeCont, partial)
+                            )
+                        )
+                    }
+                )
+                if (contResult.cancelled) {
+                    throw CancellationException("Cancelled by user")
+                }
+                if (contResult.error != null || contResult.text.isBlank()) {
+                    break
+                }
+                rawText = CodeBundleExtractor.stitchContinuation(baseBeforeCont, contResult.text)
+                val (stitchedMap, stitchedUnclosed) = extractCandidateFiles(rawText)
+                generatedFiles.clear()
+                generatedFiles.putAll(stitchedMap)
+                unclosedRecoveryUsed = stitchedUnclosed
+                if (generatedFiles.isNotEmpty() && WebCodeValidator.isCompleteAndValid(generatedFiles) && !unclosedRecoveryUsed) {
+                    break
                 }
             }
-            if (generatedFiles.isEmpty()) {
-                val extracted = CodeBundleExtractor.extract(rawText)
-                if (extracted != null) {
-                    unclosedRecoveryUsed = extracted.recoveredFromUnclosedFence
-                    extracted.files.forEach { (k, v) ->
-                        if (WebCodeValidator.isValidSafeFileName(k) &&
-                            WebCodeValidator.validateContentMatchesFilename(k, v) == null
-                        ) {
-                            generatedFiles[k] = v
-                        }
-                    }
-                }
-            }
+
             val completenessErrors = if (generatedFiles.isNotEmpty()) {
                 WebCodeValidator.validateCompleteness(generatedFiles)
             } else emptyList()
@@ -1124,35 +1221,14 @@ class StudioRepairOrchestrator(
             )
         }
 
-        // Ensure index.html exists cleanly for web builds: promote a lone custom HTML file (e.g. bounce_ball.html) or generate wrapper
+        // Ensure index.html exists cleanly for web builds: promote a custom HTML file (e.g. bounce_ball.html) or generate wrapper
         val finalFiles = generatedFiles.toMutableMap()
         if (!isNativeAnbernic && "index.html" !in finalFiles) {
-            val existingHtmlKey = finalFiles.keys.firstOrNull {
-                it.endsWith(".html", ignoreCase = true) || it.endsWith(".htm", ignoreCase = true)
-            }
-            val hasCssOrJs = finalFiles.keys.any {
-                it.endsWith(".css", ignoreCase = true) || it.endsWith(".js", ignoreCase = true)
-            }
-            if (existingHtmlKey != null && !hasCssOrJs) {
-                val htmlBody = finalFiles.remove(existingHtmlKey).orEmpty()
-                finalFiles["index.html"] = htmlBody
-            } else {
-                val scriptName = listOf("app.js", "game.js").firstOrNull { it in finalFiles }
-                    ?: finalFiles.keys.firstOrNull { it.endsWith(".js", ignoreCase = true) }
-                finalFiles["index.html"] = buildString {
-                    appendLine("<!DOCTYPE html>")
-                    appendLine("<html lang=\"en\"><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no\"><title>${project.name}</title>")
-                    if ("style.css" in finalFiles) appendLine("<link rel=\"stylesheet\" href=\"style.css\">")
-                    appendLine("</head><body>")
-                    if (isWebPage) {
-                        appendLine("<main id=\"app\"></main>")
-                    } else {
-                        appendLine("<canvas id=\"game\"></canvas>")
-                    }
-                    if (scriptName != null) appendLine("<script src=\"$scriptName\"></script>")
-                    appendLine("</body></html>")
-                }
-            }
+            CodeBundleExtractor.promotePrimaryHtmlToIndex(
+                files = finalFiles,
+                projectTitle = project.name,
+                isWebPage = isWebPage
+            )
         }
 
         // Replace starter template files cleanly so orphaned starter files never linger on disk

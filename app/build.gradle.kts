@@ -20,8 +20,8 @@ android {
     applicationId = "com.aistudio.pocketpal.k8m3qx"
     minSdk = 24
     targetSdk = 36
-    versionCode = 8
-    versionName = "8.0"
+    versionCode = 9
+    versionName = "9.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -114,7 +114,8 @@ dependencies {
   implementation(libs.androidx.navigation.compose)
   implementation(libs.androidx.room.ktx)
   implementation(libs.androidx.room.runtime)
-  implementation(libs.cssparser)
+  // Replaced SACParserCSS3 (which fails on Android ART with missing CSSPrimitiveValue) with pure-Kotlin CSS parser:
+  // implementation(libs.cssparser)
   implementation(libs.jsoup)
   implementation(libs.litertlm.android)
   implementation(libs.kotlinx.coroutines.android)

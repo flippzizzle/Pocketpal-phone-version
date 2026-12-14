@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><link rel="icon" href="data:,">
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>☕ Rose Gold Coffee Facts ☕</title>
+    <style>
+        /* --- Rose Gold Styling --- */
+        :root {
+            --rose-gold: #B76E79; /* A warm, muted rose gold */
+            --dark-brown: #3E2723; /* Coffee-like dark brown */
+            --cream-bg: #FFF8F0; /* Light, creamy background */
+            --text-color: #5D4037;
+        }
+
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background-color: var(--cream-bg);
+            color: var(--text-color);
+            margin: 0;
+            padding: 0;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+        }
+
+        .container {
+            background-color: white;
+            border-radius: 20px;
+            box-shadow: 0 10px 30px rgba(183, 110, 121, 0.2); /* Subtle rose gold shadow */
+            padding: 40px;
+            max-width: 800px;
+            width: 90%;
+            text-align: center;
+            border: 3px solid var(--rose-gold);
+        }
+
+        h1 {
+            color: var(--rose-gold);
+            font-size: 2.5em;
+            margin-bottom: 10px;
+            text-shadow: 1px 1px 2px rgba(0, 0, 0, 0.1);
+        }
+
+        .subtitle {
+            color: var(--dark-brown);
+            font-style: italic;
+            margin-bottom: 30px;
+        }
+
+        .fact-list {
+            list-style: none;
+            padding: 0;
+            text-align: left;
+        }
+
+        .fact-item {
+            background-color: #fdf5f5; /* Very light pinkish tint */
+            margin-bottom: 15px;
+            padding: 15px 20px;
+            border-left: 5px solid var(--rose-gold);
+            border-radius: 8px;
+            transition: transform 0.2s ease;
+        }
+
+        .fact-item:hover {
+            transform: translateY(-3px);
+            box-shadow: 0 4px 15px rgba(183, 110, 121, 0.15);
+        }
+
+        .fact-number {
+            font-weight: bold;
+            color: var(--rose-gold);
+            margin-right: 10px;
+            font-size: 1.2em;
+        }
+
+        .fact-text {
+            line-height: 1.6;
+        }
+
+        /* --- Interactive Element --- */
+        #reveal-btn {
+            background-color: var(--rose-gold);
+            color: white;
+            border: none;
+            padding: 12px 25px;
+            font-size: 1.1em;
+            border-radius: 30px;
+            cursor: pointer;
+            margin-top: 30px;
+            transition: background-color 0.3s ease, transform 0.2s ease;
+            box-shadow: 0 4px 10px rgba(183, 110, 121, 0.4);
+        }
+
+        #reveal-btn:hover {
+            background-color: #a05a68; /* Slightly darker rose gold */
+            transform: scale(1.05);
+        }
+
+        #reveal-btn:active {
+            transform: scale(0.98);
+        }
+
+        .hidden {
+            display: none;
+        }
+    </style>
+</head>
+<body>
+
+    <div class="container">
+        <h1>☕ The Coffee Chronicle ☕</h1>
+        <p class="subtitle">10 Facts to Fuel Your Curiosity</p>
+
+        <div id="fact-display">
+            <ul class="fact-list" id="coffee-facts">
+                <!-- Facts will be injected here by JavaScript -->
+            </ul>
+        </div>
+
+        <button id="reveal-btn">Reveal All Facts</button>
+    </div>
+
+    <script>
+        const facts = [
+            "1. Coffee beans are technically the seeds of the coffee cherry fruit.",
+            "2. The world's largest coffee producer is Brazil, followed by Vietnam.",
+            "3. Arabica coffee beans are generally considered higher quality and more aromatic than Robusta beans.",
+            "4. Coffee was first recorded in Ethiopia, where it was traditionally consumed by goats.",
+            "5. The process of roasting coffee is what develops the complex flavors and aromas we love.",
+            "6. A single cup of coffee can contain between 95 and 200 milligrams of caffeine.",
+            "7. Coffee is one of the world's most traded commodities, with billions of dollars changing hands annually.",
+            "8. The first documented coffee house in Europe opened in 1645 in Venice, Italy.",
+            "9. Different growing altitudes significantly affect the flavor profile of the coffee bean.",
+            "10. Coffee is not a stimulant in the same way as an amphetamine; it works by blocking adenosine, a neurotransmitter that makes you feel tired."
+        ];
+
+        const factListElement = document.getElementById('coffee-facts');
+        const revealButton = document.getElementById('reveal-btn');
+        const factDisplay = document.getElementById('fact-display');
+
+        // Initially hide all facts
+        facts.forEach((fact, index) => {
+            const listItem = document.createElement('li');
+            listItem.className = 'fact-item hidden';
+            listItem.innerHTML = `<span class="fact-number">${index + 1}.</span> <span class="fact-text">${fact}</span>`;
+            factListElement.appendChild(listItem);
+        });
+
+        // Function to reveal facts
+        revealButton.addEventListener('click', () => {
+            const items = document.querySelectorAll('.fact-item');
+            items.forEach(item => {
+                item.classList.remove('hidden');
+            });
+            revealButton.textContent = "Facts Revealed! ☕";
+            revealButton.disabled = true;
+        });
+
+        // Initial state: Only show the button
+        revealButton.textContent = "Reveal All Facts";
+    </script>
+
+</body>
+</html>

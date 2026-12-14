@@ -6,6 +6,8 @@ import androidx.lifecycle.viewModelScope
 import com.example.PocketPalApplication
 import com.example.ai.EnginePhase
 import com.example.ai.GenerationOptions
+import com.example.ai.GenerationResult
+import com.example.ai.TokenBudget
 import com.example.data.db.ChatMessageEntity
 import com.example.data.db.ConversationEntity
 import com.example.data.db.MemoryCategory
@@ -21,6 +23,7 @@ import com.example.research.DocumentIngestor
 import com.example.research.IngestedDocument
 import com.example.research.WebCitation
 import com.example.research.WebResearchResult
+import com.example.studio.CodeBundleExtractor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -500,24 +503,13 @@ class ChatViewModel(private val app: PocketPalApplication) : ViewModel() {
             _uiState.update { it.copy(isGenerating = true, streamingText = "") }
 
             val isCodingPrompt = isCodingOrGamePrompt(text)
-            val result = app.inferenceEngine.generateStreaming(
+            val result = generateCodingAwareStreaming(
                 systemInstruction = systemPrompt,
                 historyMessages = recentHistory,
                 userPrompt = modelUserPrompt,
+                rawGoalText = text,
                 settings = settings,
-                options = GenerationOptions(
-                    useCodingPreset = isCodingPrompt && settings.codingPresetEnabled,
-                    maxOutputChars = if (isCodingPrompt) 24_000 else 20_000,
-                    reservedOutputTokens = if (isCodingPrompt) {
-                        com.example.ai.TokenBudget.CODING_GENERATION_OUTPUT_TOKENS
-                    } else {
-                        com.example.ai.TokenBudget.DEFAULT_RESERVED_OUTPUT_TOKENS
-                    },
-                    enableRepetitionGuard = true
-                ),
-                onChunk = { partial ->
-                    _uiState.update { it.copy(streamingText = partial) }
-                }
+                isCodingPrompt = isCodingPrompt
             )
 
             val finalContent = result.text.ifBlank {
@@ -596,22 +588,13 @@ class ChatViewModel(private val app: PocketPalApplication) : ViewModel() {
             )
             _uiState.update { it.copy(isGenerating = true, streamingText = "") }
             val isCodingRegen = isCodingOrGamePrompt(lastUser.content)
-            val res = app.inferenceEngine.generateStreaming(
+            val res = generateCodingAwareStreaming(
                 systemInstruction = sysPrompt,
                 historyMessages = priorHistory,
                 userPrompt = lastUser.content,
+                rawGoalText = lastUser.content,
                 settings = settings,
-                options = GenerationOptions(
-                    useCodingPreset = isCodingRegen && settings.codingPresetEnabled,
-                    maxOutputChars = if (isCodingRegen) 24_000 else 20_000,
-                    reservedOutputTokens = if (isCodingRegen) {
-                        com.example.ai.TokenBudget.CODING_GENERATION_OUTPUT_TOKENS
-                    } else {
-                        com.example.ai.TokenBudget.DEFAULT_RESERVED_OUTPUT_TOKENS
-                    },
-                    enableRepetitionGuard = true
-                ),
-                onChunk = { partial -> _uiState.update { it.copy(streamingText = partial) } }
+                isCodingPrompt = isCodingRegen
             )
             chatDao.updateMessage(
                 ChatMessageEntity(
@@ -628,6 +611,69 @@ class ChatViewModel(private val app: PocketPalApplication) : ViewModel() {
             )
             _uiState.update { it.copy(isGenerating = false, streamingText = "") }
         }
+    }
+
+    private suspend fun generateCodingAwareStreaming(
+        systemInstruction: String,
+        historyMessages: List<Pair<String, String>>,
+        userPrompt: String,
+        rawGoalText: String,
+        settings: AppSettings,
+        isCodingPrompt: Boolean
+    ): GenerationResult {
+        val options = GenerationOptions(
+            useCodingPreset = isCodingPrompt && settings.codingPresetEnabled,
+            maxOutputChars = if (isCodingPrompt) 24_000 else 20_000,
+            reservedOutputTokens = if (isCodingPrompt) {
+                TokenBudget.CODING_GENERATION_OUTPUT_TOKENS
+            } else {
+                TokenBudget.DEFAULT_RESERVED_OUTPUT_TOKENS
+            },
+            enableRepetitionGuard = true
+        )
+        val initial = app.inferenceEngine.generateStreaming(
+            systemInstruction = systemInstruction,
+            historyMessages = historyMessages,
+            userPrompt = userPrompt,
+            settings = settings,
+            options = options,
+            onChunk = { partial ->
+                _uiState.update { it.copy(streamingText = partial) }
+            }
+        )
+        if (!isCodingPrompt || initial.cancelled || initial.error != null || initial.abortedReason != null) {
+            return initial
+        }
+
+        var accumulated = initial.text
+        var round = 0
+        while (round < 2 && CodeBundleExtractor.needsContinuation(accumulated)) {
+            round++
+            val baseBeforeCont = accumulated
+            val tailAnchor = CodeBundleExtractor.tailAnchorForContinuation(baseBeforeCont, maxLines = 30)
+            val contPrompt = buildString {
+                appendLine("Goal: ${rawGoalText.take(200)}")
+                appendLine("Your previous output stopped mid-file. Continue EXACTLY from where it stopped without repeating earlier lines; output ONLY the remaining code and closing tags/fences:")
+                appendLine(tailAnchor)
+            }
+            val contRes = app.inferenceEngine.generateStreaming(
+                systemInstruction = "Continue the unfinished code output seamlessly from where it stopped. Output ONLY the remaining code, missing files, and closing tags/fences with zero ellipses or stubs.",
+                historyMessages = emptyList(),
+                userPrompt = contPrompt,
+                settings = settings,
+                options = options,
+                onChunk = { part ->
+                    val combined = CodeBundleExtractor.stitchContinuation(baseBeforeCont, part)
+                    _uiState.update { it.copy(streamingText = combined) }
+                }
+            )
+            if (contRes.cancelled || contRes.error != null || contRes.text.isBlank()) {
+                break
+            }
+            accumulated = CodeBundleExtractor.stitchContinuation(baseBeforeCont, contRes.text)
+            _uiState.update { it.copy(streamingText = accumulated) }
+        }
+        return initial.copy(text = accumulated)
     }
 
     fun buildExportMarkdown(): String {
@@ -657,6 +703,7 @@ class ChatViewModel(private val app: PocketPalApplication) : ViewModel() {
             appendLine("INTEGRATED STUDIO & ANBERNIC RG35XXSP CAPABILITY: This app has an integrated Studio with Live Preview, a JavaScript Debugger, single-file HTML5 export, and ZIP bundle export right on the device. NEVER say you cannot write, create, or test games, web pages, or apps, and NEVER tell the user to save files on a desktop PC.")
             appendLine("- For HTML web pages & interactive web apps: emit complete, polished, self-contained `index.html`, `style.css`, and `app.js` fenced blocks (preceded by filename). Use semantic HTML5 (`<header>`, `<main>`, `<section>`), responsive CSS Grid/Flexbox with `:root` theme variables, crisp inline `<svg>` icons/art where helpful, null-safe DOM bindings, and zero external URLs, CDNs, or placeholder text.")
             appendLine("- For HTML5 mobile & Anbernic RG35XXSP web games: emit complete, playable, self-contained `index.html`, `style.css`, and `game.js` with zero `// TODO` stubs or external assets. Use delta-time (`dt` clamped <= 0.05s) `requestAnimationFrame` loops, crisp Canvas 2D procedural maps/sprites, WebAudio SFX, clear TITLE/PLAYING/GAME_OVER/RESTART flow, and BOTH pointer/touch (`touch-action: none`) AND keyboard/RG35XXSP D-pad+ABXY (`ArrowKeys`, `KeyZ/X/A/S`, `Enter`, `Shift`, `navigator.getGamepads()`).")
+            appendLine("- For complex games or apps: keep architecture compact and modular (~120-240 lines per file, data-driven arrays/loops instead of bloated comments or repeated blocks) so every file finishes cleanly.")
             appendLine("- For native Anbernic RG35XXSP standalone apps (Allwinner H700 ARM64, 1GB RAM, 640x480 4:3, muOS/Knulli/Stock OS): emit `launch.sh` (`#!/bin/sh`, Unix LF) and `main.py` (Pygame/SDL2 640x480 with procedural graphics + `pygame.joystick` D-pad/ABXY/Start/Select + keyboard fallback + clean quit), plus `README_RG35XXSP.txt` if helpful.")
             appendLine("Let the user know they can tap 'Build & Play in Studio' or 'Save RG35XXSP App in Studio' right below your message.")
             appendLine("CRITICAL HONESTY RULE: Only state facts you know or that appear in [PERMANENT MEMORY CONTEXT] or [EXTERNAL WEB REFERENCE]. If information is missing (such as an untaught fictional creature detail or unknown fact), clearly say you do not know rather than inventing an answer.")

@@ -28,6 +28,12 @@ data class ToolExecutionOutcome(
  */
 object StudioContextBuilder {
 
+    private fun ValidationIssue.isTailTruncationError(): Boolean =
+        code == "UNCLOSED_SCRIPT_TAG" ||
+            code == "UNCLOSED_STYLE_TAG" ||
+            code == "INCOMPLETE_HTML_EOF" ||
+            message.contains("EOF", ignoreCase = true)
+
     fun buildPromptContext(
         projectName: String,
         activeFileName: String,
@@ -41,6 +47,10 @@ object StudioContextBuilder {
         val totalChars = allFiles.values.sumOf { it.length }
         val errorFiles = deduplicatedErrors.mapNotNull { it.mappedFile.takeIf { f -> f.isNotBlank() } }.toSet() +
             validationReport.errors.map { it.fileName }.toSet()
+        val tailTruncatedFiles = validationReport.errors
+            .filter { it.isTailTruncationError() }
+            .map { it.fileName }
+            .toSet()
 
         val activeErrMsgs = (validationReport.errors.map { it.message } +
             deduplicatedErrors.map { it.message }).toSet()
@@ -97,10 +107,14 @@ object StudioContextBuilder {
                     appendLine("- [RUNTIME ${log.severity.name}] $loc$countNote: ${log.message}")
                 }
 
-                // Provide exact unnumbered lines around top error spots so 4B models can copy verbatim SEARCH lines
+                // Provide exact unnumbered lines around top error spots (or file tail on EOF/unclosed truncation)
                 val errorTargets = buildList {
                     validationReport.errors.forEach { err ->
-                        if (err.fileName in allFiles) add(err.fileName to err.line)
+                        if (err.fileName in allFiles) {
+                            val fileLines = allFiles[err.fileName].orEmpty().lines().size.coerceAtLeast(1)
+                            val targetLine = if (err.isTailTruncationError()) fileLines else err.line
+                            add(err.fileName to targetLine)
+                        }
                     }
                     deduplicatedErrors.filter { it.severity == ConsoleSeverity.ERROR }.forEach { log ->
                         if (log.mappedFile in allFiles) add(log.mappedFile to log.mappedLine)
@@ -112,12 +126,16 @@ object StudioContextBuilder {
                     errorTargets.forEach { (fName, errLine) ->
                         val lines = allFiles[fName].orEmpty().lines()
                         if (lines.isNotEmpty()) {
+                            val isTailTarget = fName in tailTruncatedFiles && errLine == lines.size
                             val center = (errLine ?: lines.size).coerceIn(1, lines.size)
-                            val from = (center - 2).coerceAtLeast(1)
-                            val to = (center + 2).coerceAtMost(lines.size)
+                            val from = if (isTailTarget) (lines.size - 5).coerceAtLeast(1) else (center - 2).coerceAtLeast(1)
+                            val to = if (isTailTarget) lines.size else (center + 2).coerceAtMost(lines.size)
                             appendLine("FILE: $fName")
                             for (ln in from..to) {
                                 appendLine(lines[ln - 1])
+                            }
+                            if (isTailTarget) {
+                                appendLine("NOTE: '$fName' is truncated at EOF (line ${lines.size}). Copy the last 2 lines above into SEARCH and append the missing closing code + </script></body></html> in REPLACE.")
                             }
                         }
                     }
@@ -155,10 +173,17 @@ object StudioContextBuilder {
                 remainingChars -= formattedFull.length
                 remainingTokens -= fullTokens
             } else {
-                // Gather all exact error lines in this file so oversized single files (like 280+ line HTML)
-                // still provide exact error windows rather than blowing the 4096-token KV limit!
+                // Gather exact error lines (and bottom tail for EOF/unclosed-tag files) so oversized files
+                // stay focused on actionable lines within the 4096-token KV budget.
+                val fileLineCount = content.lines().size.coerceAtLeast(1)
                 val errLines = buildSet {
-                    validationReport.errors.filter { it.fileName == name }.mapNotNull { it.line }.forEach(::add)
+                    validationReport.errors.filter { it.fileName == name }.forEach { err ->
+                        if (err.isTailTruncationError()) {
+                            add(fileLineCount)
+                        } else {
+                            err.line?.let(::add)
+                        }
+                    }
                     deduplicatedErrors.filter { it.mappedFile == name }.mapNotNull { it.mappedLine }.forEach(::add)
                 }
                 if (remainingTokens >= 240 && (errLines.isNotEmpty() || fileSections.isEmpty())) {

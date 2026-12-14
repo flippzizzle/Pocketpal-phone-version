@@ -164,6 +164,178 @@ object CodeBundleExtractor {
         )
     }
 
+    /**
+     * Returns true when a generated coding response was cut off mid-file (unclosed code fence,
+     * unclosed `<script>`/`<style>`/`</html>`, unclosed JS bracket at EOF, or missing linked asset).
+     */
+    fun needsContinuation(
+        markdown: String,
+        preferredExistingFiles: Map<String, String> = emptyMap()
+    ): Boolean {
+        val bundle = extract(markdown, preferredExistingFiles) ?: return false
+        if (bundle.recoveredFromUnclosedFence) return true
+        val completeness = WebCodeValidator.validateCompleteness(bundle.files)
+        if (completeness.any { it.code == "INCOMPLETE_HTML_EOF" }) return true
+        val report = WebCodeValidator.validateProjectFiles(bundle.files)
+        return report.errors.any { err ->
+            err.code == "UNCLOSED_SCRIPT_TAG" ||
+                err.code == "UNCLOSED_STYLE_TAG" ||
+                err.code == "JS_UNCLOSED_BRACKET" ||
+                err.code == "MISSING_JS_REF" ||
+                err.code == "MISSING_CSS_REF" ||
+                err.message.contains("EOF", ignoreCase = true)
+        }
+    }
+
+    /**
+     * Compact tail excerpt used to anchor a seamless continuation generation inside small KV windows.
+     */
+    fun tailAnchorForContinuation(text: String, maxLines: Int = 32, maxChars: Int = 1_500): String {
+        val cleaned = RepetitionGuard.stripThinkingTags(text).trimEnd()
+        val lines = cleaned.lines().takeLast(maxLines)
+        val joined = lines.joinToString("\n")
+        return if (joined.length > maxChars) joined.takeLast(maxChars) else joined
+    }
+
+    /**
+     * Stitches a continuation chunk onto a truncated markdown/code response:
+     * strips <thought> blocks, drops redundant opening ``` fences when the base already has an open fence,
+     * removes overlapping repeated anchor lines, and closes dangling trailing code fences when HTML ends.
+     */
+    fun stitchContinuation(original: String, continuation: String): String {
+        val baseRaw = RepetitionGuard.stripThinkingTags(original).trimEnd('\r', '\n')
+        var cont = RepetitionGuard.stripThinkingTags(continuation)
+            .replace("\r\n", "\n")
+            .trimStart('\r', '\n')
+        if (cont.isBlank()) return baseRaw
+
+        // Count opening/closing ``` fence lines in base to know whether we are currently inside an open fence
+        val baseLines = baseRaw.lines()
+        val fenceCount = baseLines.count { it.trimStart().startsWith("```") }
+        val baseHasOpenFence = (fenceCount % 2) == 1
+
+        if (baseHasOpenFence) {
+            // Drop accidental duplicate opening fence emitted at the start of continuation
+            val firstLine = cont.lineSequence().firstOrNull()?.trimStart().orEmpty()
+            if (firstLine.startsWith("```") && firstLine.length <= 32) {
+                cont = cont.substringAfter('\n', missingDelimiterValue = "")
+            }
+        }
+        if (cont.isBlank()) return baseRaw
+
+        // Trim overlapping lines if the model repeated 1..6 trailing anchor lines
+        val contLines = cont.lines()
+        val nonEmptyBaseTail = baseLines.filter { it.isNotBlank() }
+        var overlapCount = 0
+        val maxCheck = minOf(6, baseLines.size, contLines.size)
+        for (k in maxCheck downTo 1) {
+            val baseSlice = baseLines.takeLast(k).map { it.trim() }
+            val contSlice = contLines.take(k).map { it.trim() }
+            if (baseSlice.any { it.isNotEmpty() } && baseSlice == contSlice) {
+                overlapCount = k
+                break
+            }
+        }
+        if (overlapCount == 0 && nonEmptyBaseTail.isNotEmpty()) {
+            // Also check single last non-blank line repeated as line 0 of continuation
+            val firstNonEmptyContIdx = contLines.indexOfFirst { it.isNotBlank() }
+            if (firstNonEmptyContIdx in 0..2 &&
+                contLines[firstNonEmptyContIdx].trim() == nonEmptyBaseTail.last().trim() &&
+                contLines[firstNonEmptyContIdx].trim().length >= 6
+            ) {
+                overlapCount = firstNonEmptyContIdx + 1
+            }
+        }
+
+        val remainingCont = if (overlapCount > 0) {
+            contLines.drop(overlapCount).joinToString("\n")
+        } else {
+            cont
+        }
+        if (remainingCont.isBlank()) return baseRaw
+
+        val stitched = if (overlapCount > 0 || original.endsWith("\n")) {
+            "$baseRaw\n$remainingCont"
+        } else {
+            val lastChar = baseRaw.lastOrNull()
+            val firstChar = remainingCont.firstOrNull()
+            val needsNewline = lastChar != null && !lastChar.isWhitespace() &&
+                (lastChar in setOf(';', '}', '>') ||
+                    remainingCont.startsWith("</") ||
+                    remainingCont.startsWith("<script") ||
+                    remainingCont.startsWith("</script") ||
+                    remainingCont.startsWith("</body") ||
+                    remainingCont.startsWith("</html") ||
+                    remainingCont.startsWith("```") ||
+                    (firstChar != null && firstChar == '<'))
+            if (needsNewline) "$baseRaw\n$remainingCont" else "$baseRaw$remainingCont"
+        }
+
+        val finalFenceCount = stitched.lines().count { it.trimStart().startsWith("```") }
+        return if ((finalFenceCount % 2) == 1 && stitched.contains("</html>", ignoreCase = true)) {
+            "$stitched\n```"
+        } else {
+            stitched
+        }
+    }
+
+    /**
+     * Ensures web projects always have `index.html` by promoting any primary `.html`/`.htm` file
+     * (e.g. `bounce_ball.html`) cleanly even when companion `.css`/`.js` files exist, or generating
+     * an `index.html` wrapper only if no HTML file is present at all.
+     */
+    fun promotePrimaryHtmlToIndex(
+        files: MutableMap<String, String>,
+        projectTitle: String,
+        isWebPage: Boolean = false
+    ) {
+        if ("index.html" in files) return
+        val existingHtmlKey = files.keys.firstOrNull {
+            it.endsWith(".html", ignoreCase = true) || it.endsWith(".htm", ignoreCase = true)
+        }
+        if (existingHtmlKey != null) {
+            var htmlBody = files.remove(existingHtmlKey).orEmpty()
+            val cssFiles = files.keys.filter { it.endsWith(".css", ignoreCase = true) }
+            val jsFiles = files.keys.filter { it.endsWith(".js", ignoreCase = true) }
+
+            cssFiles.forEach { cssName ->
+                if (!htmlBody.contains(cssName, ignoreCase = true) && htmlBody.contains("</head>", ignoreCase = true)) {
+                    htmlBody = htmlBody.replaceFirst(
+                        Regex("</head>", RegexOption.IGNORE_CASE),
+                        "<link rel=\"stylesheet\" href=\"$cssName\">\n</head>"
+                    )
+                }
+            }
+            jsFiles.forEach { jsName ->
+                if (!htmlBody.contains(jsName, ignoreCase = true) && htmlBody.contains("</body>", ignoreCase = true)) {
+                    htmlBody = htmlBody.replaceFirst(
+                        Regex("</body>", RegexOption.IGNORE_CASE),
+                        "<script src=\"$jsName\"></script>\n</body>"
+                    )
+                }
+            }
+            files["index.html"] = htmlBody
+        } else {
+            val scriptName = listOf("app.js", "game.js").firstOrNull { it in files }
+                ?: files.keys.firstOrNull { it.endsWith(".js", ignoreCase = true) }
+            val hasCss = "style.css" in files
+            val cssName = if (hasCss) "style.css" else files.keys.firstOrNull { it.endsWith(".css", ignoreCase = true) }
+            files["index.html"] = buildString {
+                appendLine("<!DOCTYPE html>")
+                appendLine("<html lang=\"en\"><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no\"><title>$projectTitle</title>")
+                if (cssName != null) appendLine("<link rel=\"stylesheet\" href=\"$cssName\">")
+                appendLine("</head><body>")
+                if (isWebPage) {
+                    appendLine("<main id=\"app\"></main>")
+                } else {
+                    appendLine("<canvas id=\"game\"></canvas>")
+                }
+                if (scriptName != null) appendLine("<script src=\"$scriptName\"></script>")
+                appendLine("</body></html>")
+            }
+        }
+    }
+
     private fun hasAdjacentFileRef(contextBefore: String, fenceHint: String, code: String, ext: String): Boolean {
         if (fenceHint.lowercase().endsWith(ext)) return true
         val tailLines = contextBefore.lines().map { it.trim() }.filter { it.isNotEmpty() }.takeLast(4)
