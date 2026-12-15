@@ -106,6 +106,7 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
     val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()
 
     private val consoleDeduplicator = ConsoleErrorDeduplicator()
+    private var openProjectJob: Job? = null
     private var activeRepairJob: Job? = null
     private var activeSelfTestJob: Job? = null
 
@@ -132,13 +133,16 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
         viewModelScope.launch {
             workspace.ensureStarterProjectIfEmpty()
             projects.collect { list ->
+                if (openProjectJob?.isActive == true || activeRepairJob?.isActive == true) {
+                    return@collect
+                }
                 val current = _uiState.value.selectedProject
                 if (current == null && list.isNotEmpty()) {
-                    openProject(list.first())
+                    openProjectInternal(list.first())
                 } else if (current != null) {
                     val refreshed = list.firstOrNull { it.id == current.id }
                     if (refreshed == null) {
-                        list.firstOrNull()?.let { openProject(it) } ?: _uiState.update {
+                        list.firstOrNull()?.let { openProjectInternal(it) } ?: _uiState.update {
                             it.copy(selectedProject = null, files = emptyList(), editorText = "")
                         }
                     }
@@ -148,46 +152,51 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
     }
 
     fun openProject(project: CodingProjectEntity) {
-        viewModelScope.launch {
-            consoleDeduplicator.clear()
-            val files = workspace.listProjectFiles(project)
-            val allContents = workspace.readAllProjectFiles(project)
-            val validation = WebCodeValidator.validateProjectFiles(allContents)
-            val checkpoints = workspace.listCheckpoints(project)
-            val history = workspace.loadDebugHistory(project)
+        openProjectJob?.cancel()
+        openProjectJob = viewModelScope.launch {
+            openProjectInternal(project)
+        }
+    }
 
-            val targetFile = files.firstOrNull { it.name == "main.py" }?.name
-                ?: files.firstOrNull { it.name == "app.js" }?.name
-                ?: files.firstOrNull { it.name == "game.js" }?.name
-                ?: files.firstOrNull()?.name
-                ?: "index.html"
-            val text = allContents[targetFile] ?: workspace.readFile(project, targetFile)
-            val bundle = workspace.buildPreviewHtmlWithSourceMap(project)
-            val inferredPlatform = inferTargetPlatform(project, files, allContents)
+    private suspend fun openProjectInternal(project: CodingProjectEntity) {
+        consoleDeduplicator.clear()
+        val files = workspace.listProjectFiles(project)
+        val allContents = workspace.readAllProjectFiles(project)
+        val validation = WebCodeValidator.validateProjectFiles(allContents)
+        val checkpoints = workspace.listCheckpoints(project)
+        val history = workspace.loadDebugHistory(project)
 
-            _uiState.update {
-                it.copy(
-                    selectedProject = project,
-                    files = files,
-                    allProjectFiles = allContents,
-                    activeFileName = targetFile,
-                    editorText = text,
-                    previousEditorText = null,
-                    hasUnsavedChanges = false,
-                    previewHtml = bundle.html,
-                    previewLineMappings = bundle.lineMappings,
-                    previewVerificationToken = bundle.verificationToken,
-                    previewNonce = it.previewNonce + 1,
-                    targetPlatform = inferredPlatform,
-                    rg35xxspPadEnabled = inferredPlatform == StudioTargetPlatform.RG35XXSP_HTML5 && !text.contains("data-key="),
-                    debugLogs = emptyList(),
-                    validationReport = validation,
-                    lastVerification = null,
-                    checkpoints = checkpoints,
-                    debugHistory = history,
-                    lastRepairReport = null
-                )
-            }
+        val targetFile = files.firstOrNull { it.name == "main.py" }?.name
+            ?: files.firstOrNull { it.name == "app.js" }?.name
+            ?: files.firstOrNull { it.name == "game.js" }?.name
+            ?: files.firstOrNull()?.name
+            ?: "index.html"
+        val text = allContents[targetFile] ?: workspace.readFile(project, targetFile)
+        val bundle = workspace.buildPreviewHtmlWithSourceMap(project)
+        val inferredPlatform = inferTargetPlatform(project, files, allContents)
+
+        _uiState.update {
+            it.copy(
+                selectedProject = project,
+                files = files,
+                allProjectFiles = allContents,
+                activeFileName = targetFile,
+                editorText = text,
+                previousEditorText = null,
+                hasUnsavedChanges = false,
+                previewHtml = bundle.html,
+                previewLineMappings = bundle.lineMappings,
+                previewVerificationToken = bundle.verificationToken,
+                previewNonce = it.previewNonce + 1,
+                targetPlatform = inferredPlatform,
+                rg35xxspPadEnabled = inferredPlatform == StudioTargetPlatform.RG35XXSP_HTML5 && !text.contains("data-key="),
+                debugLogs = emptyList(),
+                validationReport = validation,
+                lastVerification = null,
+                checkpoints = checkpoints,
+                debugHistory = history,
+                lastRepairReport = null
+            )
         }
     }
 
@@ -303,9 +312,10 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
     }
 
     fun createProject(name: String, description: String, template: ProjectTemplate) {
-        viewModelScope.launch {
+        openProjectJob?.cancel()
+        openProjectJob = viewModelScope.launch {
             val created = workspace.createProject(name, description, template)
-            openProject(created)
+            openProjectInternal(created)
             _uiState.update { it.copy(statusMessage = "Created project '${created.name}'") }
         }
     }
@@ -516,7 +526,9 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
     }
 
     fun createAndRunProjectFromBundle(name: String, bundle: ExtractedCodeBundle) {
-        viewModelScope.launch {
+        openProjectJob?.cancel()
+        activeRepairJob?.cancel()
+        openProjectJob = viewModelScope.launch {
             if (bundle.isWebProject || bundle.isNativeAnbernicProject) {
                 val created = workspace.createProjectFromFiles(
                     name = name,
@@ -533,19 +545,25 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                 val needsAutoRepair = bundle.isWebProject && (
                     !validation.isValid || completeness.isNotEmpty() || bundle.recoveredFromUnclosedFence
                     )
-                openProject(created)
+                openProjectInternal(created)
                 if (needsAutoRepair) {
                     _uiState.update {
                         it.copy(
                             activePane = StudioPane.AI_DEBUG,
+                            validationReport = validation,
                             statusMessage = "Detected ${validation.errors.size + completeness.size} error(s) in imported code — running AI repair automatically..."
                         )
                     }
-                    runAutonomousAiFix("Complete and fix all syntax, truncation, or missing closing tag errors in this project so it runs cleanly in Preview.")
+                    openProjectJob = null
+                    runAutonomousAiFix(
+                        customTask = "Complete and fix all syntax, truncation, or missing closing tag errors in this project so it runs cleanly in Preview.",
+                        targetProject = created
+                    )
                 } else {
                     _uiState.update {
                         it.copy(
                             activePane = StudioPane.PREVIEW,
+                            validationReport = validation,
                             statusMessage = "Created '${created.name}' (${allContents.keys.joinToString(", ")})!"
                         )
                     }
@@ -561,14 +579,19 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
      * Autonomous Diagnose -> Structured Tool Call / Patch -> Validate -> Live Preview Verification ->
      * Delta Compare -> Commit or Rollback repair workflow using local Gemma 4 E4B.
      */
-    fun runAutonomousAiFix(customTask: String? = null) {
-        val project = _uiState.value.selectedProject ?: return
+    fun runAutonomousAiFix(customTask: String? = null, targetProject: CodingProjectEntity? = null) {
+        val project = targetProject ?: _uiState.value.selectedProject ?: return
         val task = (customTask ?: _uiState.value.aiPrompt).trim()
         if (task.isEmpty() || _uiState.value.isAiGenerating) return
 
+        if (targetProject == null) {
+            openProjectJob?.cancel()
+        }
         activeRepairJob?.cancel()
         activeRepairJob = viewModelScope.launch {
-            if (_uiState.value.hasUnsavedChanges) {
+            if (_uiState.value.selectedProject?.id != project.id) {
+                openProjectInternal(project)
+            } else if (_uiState.value.hasUnsavedChanges) {
                 workspace.writeFile(project, _uiState.value.activeFileName, _uiState.value.editorText)
             }
 
@@ -580,11 +603,24 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                 maxResults = 4,
                 maxCharsBudget = 1000
             )
-            val baselineErrors = consoleDeduplicator.snapshot().filter { it.severity != ConsoleSeverity.LOG }
+            val preFiles = workspace.readAllProjectFiles(project)
+            val preValidation = WebCodeValidator.validateProjectFiles(preFiles)
+            var baselineErrors = consoleDeduplicator.snapshot().filter { it.severity != ConsoleSeverity.LOG }
+            if ("index.html" in preFiles &&
+                preValidation.isValid &&
+                baselineErrors.none { it.severity == ConsoleSeverity.ERROR } &&
+                _uiState.value.lastVerification == null
+            ) {
+                val baselineBundle = workspace.buildPreviewHtmlWithSourceMap(project, injectDebugBridge = true)
+                val baselineVerify = runWebViewVerificationForBundle(project, baselineBundle)
+                _uiState.update { it.copy(lastVerification = baselineVerify) }
+                baselineErrors = consoleDeduplicator.snapshot().filter { it.severity != ConsoleSeverity.LOG }
+            }
 
             _uiState.update {
                 it.copy(
                     isAiGenerating = true,
+                    validationReport = preValidation,
                     aiReply = "",
                     aiExtractedCode = null,
                     aiExtractedBundle = null,
@@ -682,6 +718,7 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
             idea.split(Regex("\\s+")).take(3).joinToString(" ").replace(Regex("[^a-zA-Z0-9 _-]"), "").trim().ifEmpty { "AI Game" }
         }
 
+        openProjectJob?.cancel()
         activeRepairJob?.cancel()
         activeRepairJob = viewModelScope.launch {
             if (!ensureLocalModelReady()) return@launch
@@ -696,7 +733,7 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                     StudioTargetPlatform.HTML5_TOUCH -> ProjectTemplate.BLANK
                 }
             )
-            openProject(starterProject)
+            openProjectInternal(starterProject)
 
             val settings = app.settingsStore.settingsFlow.first()
             val retrieved = app.memoryRetriever.retrieveForQuery(
@@ -813,7 +850,13 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
             lower.contains("web page") || lower.contains("website") || lower.contains("web app") ||
             lower.contains("dashboard") || lower.contains("calculator") || lower.contains("app") ||
             lower.contains("arcade") || lower.contains("rpg") || lower.contains("puzzle") ||
-            lower.contains("canvas") || lower.contains("animation") || lower.contains("simulation")
+            lower.contains("canvas") || lower.contains("animation") || lower.contains("simulation") ||
+            lower.contains("self-contained") || lower.contains("site") || lower.contains("page") ||
+            lower.contains("shooter") || lower.contains("platformer") || lower.contains("dungeon") ||
+            lower.contains("roguelike") || lower.contains("tetris") || lower.contains("snake") ||
+            lower.contains("pong") || lower.contains("breakout") || lower.contains("maze") ||
+            lower.contains("tracker") || lower.contains("timer") || lower.contains("sim") ||
+            lower.contains("utility") || lower.contains("program") || lower.contains("interactive")
         if (hasCreateVerb && hasTargetNoun) {
             val inferredCreatePlatform = when {
                 lower.contains("anbernic") || lower.contains("rg35xxsp") -> {

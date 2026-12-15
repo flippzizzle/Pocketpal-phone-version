@@ -107,19 +107,24 @@ object StudioContextBuilder {
                     appendLine("- [RUNTIME ${log.severity.name}] $loc$countNote: ${log.message}")
                 }
 
-                // Provide exact unnumbered lines around top error spots (or file tail on EOF/unclosed truncation)
+                // Provide exact unnumbered lines around top error spots (including referenced opening brace lines or file tail on EOF truncation)
+                val openedLineRegex = Regex("""opened\s+(?:on|at)\s+line\s+(\d+)""", RegexOption.IGNORE_CASE)
                 val errorTargets = buildList {
                     validationReport.errors.forEach { err ->
                         if (err.fileName in allFiles) {
                             val fileLines = allFiles[err.fileName].orEmpty().lines().size.coerceAtLeast(1)
                             val targetLine = if (err.isTailTruncationError()) fileLines else err.line
                             add(err.fileName to targetLine)
+                            val openedLine = openedLineRegex.find(err.message)?.groupValues?.get(1)?.toIntOrNull()
+                            if (openedLine != null && openedLine in 1..fileLines) {
+                                add(err.fileName to openedLine)
+                            }
                         }
                     }
                     deduplicatedErrors.filter { it.severity == ConsoleSeverity.ERROR }.forEach { log ->
                         if (log.mappedFile in allFiles) add(log.mappedFile to log.mappedLine)
                     }
-                }.distinct().take(2)
+                }.distinct().take(3)
                 if (errorTargets.isNotEmpty()) {
                     appendLine()
                     appendLine("EXACT LINES NEAR ERROR (copy verbatim into SEARCH without line numbers):")
@@ -128,8 +133,8 @@ object StudioContextBuilder {
                         if (lines.isNotEmpty()) {
                             val isTailTarget = fName in tailTruncatedFiles && errLine == lines.size
                             val center = (errLine ?: lines.size).coerceIn(1, lines.size)
-                            val from = if (isTailTarget) (lines.size - 5).coerceAtLeast(1) else (center - 2).coerceAtLeast(1)
-                            val to = if (isTailTarget) lines.size else (center + 2).coerceAtMost(lines.size)
+                            val from = if (isTailTarget) (lines.size - 5).coerceAtLeast(1) else (center - 3).coerceAtLeast(1)
+                            val to = if (isTailTarget) lines.size else (center + 3).coerceAtMost(lines.size)
                             appendLine("FILE: $fName")
                             for (ln in from..to) {
                                 appendLine(lines[ln - 1])
@@ -162,6 +167,7 @@ object StudioContextBuilder {
 
         val fileSections = mutableListOf<String>()
         val omittedFiles = mutableListOf<String>()
+        val openedLineRegex = Regex("""opened\s+(?:on|at)\s+line\s+(\d+)""", RegexOption.IGNORE_CASE)
 
         for (name in priorityOrder) {
             val content = allFiles[name].orEmpty()
@@ -173,8 +179,8 @@ object StudioContextBuilder {
                 remainingChars -= formattedFull.length
                 remainingTokens -= fullTokens
             } else {
-                // Gather exact error lines (and bottom tail for EOF/unclosed-tag files) so oversized files
-                // stay focused on actionable lines within the 4096-token KV budget.
+                // Gather exact error lines (plus referenced opening brace lines & bottom tail for EOF files)
+                // so oversized files stay focused on actionable lines within the 4096-token KV budget.
                 val fileLineCount = content.lines().size.coerceAtLeast(1)
                 val errLines = buildSet {
                     validationReport.errors.filter { it.fileName == name }.forEach { err ->
@@ -182,6 +188,9 @@ object StudioContextBuilder {
                             add(fileLineCount)
                         } else {
                             err.line?.let(::add)
+                            openedLineRegex.find(err.message)?.groupValues?.get(1)?.toIntOrNull()
+                                ?.takeIf { it in 1..fileLineCount }
+                                ?.let(::add)
                         }
                     }
                     deduplicatedErrors.filter { it.mappedFile == name }.mapNotNull { it.mappedLine }.forEach(::add)

@@ -1169,10 +1169,13 @@ object WebCodeValidator {
     }
 
     private fun lineNumberAtCursor(text: String, cursorPos: String): Int {
-        // Jsoup ParseError cursorPos is either "line,col:pos" or "pos"
-        val linePart = cursorPos.substringBefore(',').toIntOrNull()
-        if (linePart != null && cursorPos.contains(',')) return linePart.coerceAtLeast(1)
-        val offset = cursorPos.toIntOrNull() ?: return 1
+        // Jsoup ParseError cursorPos may be "line:col", "line,col:pos", or an integer offset
+        val trimmed = cursorPos.trim()
+        if (trimmed.contains(':') || trimmed.contains(',')) {
+            val linePart = trimmed.substringBefore(',').substringBefore(':').trim().toIntOrNull()
+            if (linePart != null && linePart > 0) return linePart
+        }
+        val offset = trimmed.toIntOrNull() ?: return 1
         return lineNumberAt(text, offset)
     }
 

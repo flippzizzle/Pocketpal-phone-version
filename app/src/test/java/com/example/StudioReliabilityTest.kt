@@ -1648,4 +1648,63 @@ Line</h1>", "new": "<h1 id=\"t\">New</h1>",}}
         assertEquals(RepairOutcomeStatus.VERIFIED_FIXED, eofReport.outcomeStatus)
         workspace.deleteProject(eofProject)
     }
+
+    @Test
+    fun `html parse error line mapping, unfenced html extraction, and opening brace focus work accurately`() = runTest {
+        // 1. Jsoup HTML_PARSE_ERROR reports the real line number on multiline HTML (not line 1)
+        val brokenHtml = """
+            <!DOCTYPE html>
+            <html>
+            <head><title>Line Test</title></head>
+            <body>
+              <main>
+                <p>Hello</p>
+              </div>
+            </body>
+            </html>
+        """.trimIndent()
+        val htmlReport = WebCodeValidator.validateProjectFiles(mapOf("index.html" to brokenHtml))
+        val parseErr = htmlReport.errors.firstOrNull { it.code == "HTML_PARSE_ERROR" }
+        assertNotNull("Expected HTML_PARSE_ERROR on stray </div>", parseErr)
+        assertEquals(7, parseErr!!.line)
+
+        // 2. CodeBundleExtractor recovers unfenced HTML (both complete and truncated EOF)
+        val unfencedComplete = "Sure, here is your self-contained web app:\n\n<!DOCTYPE html><html><head><title>Self</title></head><body><canvas id='game' width='320' height='240'></canvas><script>console.log('ok');</script></body></html>"
+        val extractedUnfenced = CodeBundleExtractor.extract(unfencedComplete)
+        assertNotNull(extractedUnfenced)
+        assertTrue(extractedUnfenced!!.isWebProject)
+        assertFalse(extractedUnfenced.recoveredFromUnclosedFence)
+        assertTrue("index.html" in extractedUnfenced.files)
+
+        val unfencedTruncated = "<!DOCTYPE html><html><head><title>Cut</title></head><body><canvas id='game' width='320' height='240'></canvas><script>\nfunction loop() { ctx.fillRect(0, 0, 10, 10);"
+        val extractedCut = CodeBundleExtractor.extract(unfencedTruncated)
+        assertNotNull(extractedCut)
+        assertTrue(extractedCut!!.recoveredFromUnclosedFence)
+        assertTrue(CodeBundleExtractor.needsContinuation(unfencedTruncated))
+
+        // 3. StudioContextBuilder exposes BOTH the opening brace line and mismatched closing line even on large files
+        val jsLines = mutableListOf("<!DOCTYPE html><html><body><canvas id='game' width='320' height='240'></canvas><script>")
+        for (i in 1..14) jsLines.add("const c$i = $i;")
+        jsLines.add("function initGame() {") // line 16
+        for (i in 17..95) jsLines.add("  const row$i = $i;")
+        jsLines.add("  resetGame());") // unexpected ')' on line 96 inside '{' opened on line 16!
+        jsLines.add("}")
+        for (i in 98..150) jsLines.add("const tail$i = $i;")
+        jsLines.add("</script></body></html>")
+        val jsBrokenMap = mapOf("index.html" to jsLines.joinToString("\n"))
+        val jsReport = WebCodeValidator.validateProjectFiles(jsBrokenMap)
+        assertFalse(jsReport.isValid)
+        val ctx = com.example.studio.StudioContextBuilder.buildPromptContext(
+            projectName = "lets make a self-contained",
+            activeFileName = "index.html",
+            allFiles = jsBrokenMap,
+            deduplicatedErrors = emptyList(),
+            validationReport = jsReport,
+            history = null,
+            maxBudgetChars = 4200,
+            maxTokenBudget = 900
+        )
+        assertTrue("Context must focus opening brace line 16", ctx.contains("function initGame() {"))
+        assertTrue("Context must focus mismatched line 96", ctx.contains("resetGame());"))
+    }
 }

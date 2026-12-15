@@ -52,6 +52,29 @@ object CodeBundleExtractor {
             usedUnclosedFence = true
         }
 
+        // Recover unfenced raw HTML documents (<!DOCTYPE html>... or <html...>) when Gemma omits ``` fences
+        if (rawMatches.isEmpty()) {
+            val unfencedStart = Regex("(?i)(?:<!DOCTYPE\\s+html\\b|<html\\b)").find(cleanedMarkdown)
+            if (unfencedStart != null) {
+                val htmlTail = cleanedMarkdown.substring(unfencedStart.range.first)
+                val htmlEnd = Regex("(?i)</html>").find(htmlTail)
+                if (htmlEnd != null) {
+                    val endOffset = unfencedStart.range.first + htmlEnd.range.last + 1
+                    val candidate = cleanedMarkdown.substring(unfencedStart.range.first, endOffset).trim()
+                    if (candidate.length >= 40) {
+                        rawMatches.add(Triple(unfencedStart.range.first until endOffset, "html index.html", candidate))
+                    }
+                } else {
+                    val candidate = htmlTail.trim()
+                    if (candidate.length >= 80) {
+                        val endOffset = cleanedMarkdown.length
+                        rawMatches.add(Triple(unfencedStart.range.first until endOffset, "html index.html", candidate))
+                        usedUnclosedFence = true
+                    }
+                }
+            }
+        }
+
         if (rawMatches.isEmpty()) return null
 
         val files = linkedMapOf<String, String>()
