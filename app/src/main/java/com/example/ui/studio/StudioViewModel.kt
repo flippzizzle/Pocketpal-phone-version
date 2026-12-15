@@ -162,7 +162,8 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
         consoleDeduplicator.clear()
         val files = workspace.listProjectFiles(project)
         val allContents = workspace.readAllProjectFiles(project)
-        val validation = WebCodeValidator.validateProjectFiles(allContents)
+        val inferredPlatform = inferTargetPlatform(project, files, allContents)
+        val validation = WebCodeValidator.validateProjectFiles(allContents, inferredPlatform.label)
         val checkpoints = workspace.listCheckpoints(project)
         val history = workspace.loadDebugHistory(project)
 
@@ -173,7 +174,6 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
             ?: "index.html"
         val text = allContents[targetFile] ?: workspace.readFile(project, targetFile)
         val bundle = workspace.buildPreviewHtmlWithSourceMap(project)
-        val inferredPlatform = inferTargetPlatform(project, files, allContents)
 
         _uiState.update {
             it.copy(
@@ -219,7 +219,13 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
     }
 
     fun setTargetPlatform(platform: StudioTargetPlatform) {
-        _uiState.update { it.copy(targetPlatform = platform) }
+        val currentFiles = _uiState.value.allProjectFiles
+        val updatedValidation = if (currentFiles.isNotEmpty()) {
+            WebCodeValidator.validateProjectFiles(currentFiles, platform.label)
+        } else {
+            _uiState.value.validationReport
+        }
+        _uiState.update { it.copy(targetPlatform = platform, validationReport = updatedValidation) }
     }
 
     fun toggleRg35xxspPad() {
@@ -284,7 +290,7 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
             workspace.writeFile(project, fileName, text)
             val files = workspace.listProjectFiles(project)
             val allContents = workspace.readAllProjectFiles(project)
-            val validation = WebCodeValidator.validateProjectFiles(allContents)
+            val validation = WebCodeValidator.validateProjectFiles(allContents, _uiState.value.targetPlatform.label)
             if (switchToPreview) {
                 consoleDeduplicator.clear()
             }
@@ -415,6 +421,8 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
         }
         val parsed = parseSmokeJson(rawJson, expectedToken, reportedToken)
         val isNative = _uiState.value.targetPlatform == StudioTargetPlatform.RG35XXSP_NATIVE
+        val isGameTarget = _uiState.value.targetPlatform == StudioTargetPlatform.HTML5_TOUCH ||
+            _uiState.value.targetPlatform == StudioTargetPlatform.RG35XXSP_HTML5
         val currentErrors = consoleDeduplicator.snapshot().filter { it.severity == ConsoleSeverity.ERROR }
 
         val notes = mutableListOf<String>()
@@ -424,6 +432,7 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
         if (parsed.canvasCount > 0 && parsed.nonZeroCanvasCount == 0) notes.add("Canvas size is 0x0")
         if (!parsed.context2dOk) notes.add("Canvas context unavailable")
         if (parsed.canvasCount > 0 && !parsed.canvasPainted) notes.add("Canvas did not draw any visible pixels")
+        if (isGameTarget && parsed.instantGameOver) notes.add("Game triggered 'Game Over' immediately on load before player input")
         if (currentErrors.isNotEmpty()) notes.add("${currentErrors.size} runtime console error(s) captured")
         if (notes.isEmpty()) {
             notes.add(
@@ -439,6 +448,7 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                 parsed.domNodeCount > 0 &&
                 (parsed.canvasCount == 0 || (parsed.nonZeroCanvasCount > 0 && parsed.canvasPainted)) &&
                 parsed.context2dOk &&
+                !(isGameTarget && parsed.instantGameOver) &&
                 currentErrors.isEmpty()
         }
 
@@ -604,7 +614,7 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                 maxCharsBudget = 1000
             )
             val preFiles = workspace.readAllProjectFiles(project)
-            val preValidation = WebCodeValidator.validateProjectFiles(preFiles)
+            val preValidation = WebCodeValidator.validateProjectFiles(preFiles, _uiState.value.targetPlatform.label)
             var baselineErrors = consoleDeduplicator.snapshot().filter { it.severity != ConsoleSeverity.LOG }
             if ("index.html" in preFiles &&
                 preValidation.isValid &&
@@ -625,7 +635,7 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                     aiExtractedCode = null,
                     aiExtractedBundle = null,
                     lastRepairReport = null,
-                    repairProgress = RepairProgressUpdate(1, 3, "Creating project checkpoint & diagnosing..."),
+                    repairProgress = RepairProgressUpdate(1, 5, "Creating project checkpoint & diagnosing..."),
                     activePane = StudioPane.AI_DEBUG
                 )
             }
@@ -644,7 +654,7 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                     baselineRuntimeErrors = baselineErrors,
                     maxContextChars = settings.maxContextChars,
                     useCodingPreset = settings.codingPresetEnabled,
-                    maxIterations = 3,
+                    maxIterations = 5,
                     previewVerifier = { proj, previewBundle ->
                         runWebViewVerificationForBundle(proj, previewBundle)
                     },
@@ -900,7 +910,7 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                     StudioTargetPlatform.WEB_PAGE ->
                         appendLine("Target: Responsive HTML5 + CSS Grid/Flexbox + Vanilla JS web page/app (`index.html`, `style.css`, `app.js`). Use semantic HTML, `:root` CSS variables, inline `<svg>` if needed, and null-safe DOM selectors.")
                     StudioTargetPlatform.HTML5_TOUCH ->
-                        appendLine("Target: Self-contained HTML5 game. Use procedural maps/Canvas art + `touch-action: none` + `pointerdown`/`pointermove`/`pointerup` + delta-time `requestAnimationFrame`.")
+                        appendLine("Target: Self-contained HTML5 Canvas game. ALWAYS render with `<canvas id=\"game\">` + Canvas 2D (not DOM `div` positions), start in a waiting/Title state (never instant Game Over), wire `pointerdown`/touch + keyboard, use `touch-action: none`, delta-time `requestAnimationFrame`, and `let` for mutable state.")
                     StudioTargetPlatform.RG35XXSP_HTML5 ->
                         appendLine("Target: Anbernic RG35XXSP 640x480 (4:3) HTML5 game with Arrow keys, KeyZ/KeyX/KeyA/KeyS, Enter/Shift, gamepad API & touch buttons.")
                     StudioTargetPlatform.RG35XXSP_NATIVE ->
@@ -1295,6 +1305,7 @@ class StudioViewModel(private val app: PocketPalApplication) : ViewModel() {
                 controlsTestedCount = obj.optInt("controlsTestedCount", 0),
                 canvasPixelDelta = obj.optBoolean("canvasPixelDelta", false),
                 domStateDelta = obj.optBoolean("domStateDelta", false),
+                instantGameOver = obj.optBoolean("instantGameOver", false),
                 durationMs = obj.optLong("durationMs", 0L)
             )
         }.getOrDefault(

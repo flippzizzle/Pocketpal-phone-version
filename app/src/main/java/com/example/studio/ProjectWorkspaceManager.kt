@@ -888,6 +888,15 @@ class ProjectWorkspaceManager(
                         return count + '|' + text;
                     }
 
+                    function hasVisibleGameOverText() {
+                        try {
+                            var txt = (document.body && document.body.innerText) ? document.body.innerText : '';
+                            return /\b(?:game\s*over|you\s*(?:lose|died))\b/i.test(txt);
+                        } catch (_) {
+                            return false;
+                        }
+                    }
+
                     function exerciseControls() {
                         var controlsTested = 0;
                         var interactions = 0;
@@ -952,6 +961,7 @@ class ProjectWorkspaceManager(
                         var afterDom = domSnapshotSignature();
                         var bodyLen = document.body ? document.body.querySelectorAll('*').length : 0;
                         var textLen = document.body && document.body.innerText ? document.body.innerText.trim().length : 0;
+                        var endedGameOver = hasVisibleGameOverText();
                         var payload = JSON.stringify({
                             token: TOKEN,
                             readyState: document.readyState,
@@ -966,6 +976,7 @@ class ProjectWorkspaceManager(
                             controlsTestedCount: stats.controlsTested,
                             canvasPixelDelta: afterCanvas.canvasCount > 0 && (afterCanvas.pixelHash !== beforeSnap.pixelHash),
                             domStateDelta: afterDom !== beforeSnap.domSig,
+                            instantGameOver: !!(beforeSnap.initialGameOver || endedGameOver),
                             durationMs: Date.now() - ppStartedAt,
                             errorCount: ppErrors.length,
                             errors: ppErrors.slice(0, 12)
@@ -980,7 +991,8 @@ class ProjectWorkspaceManager(
                         var beforeCanvas = inspectCanvases();
                         var beforeSnap = {
                             pixelHash: beforeCanvas.pixelHash,
-                            domSig: domSnapshotSignature()
+                            domSig: domSnapshotSignature(),
+                            initialGameOver: hasVisibleGameOverText()
                         };
                         var stats = exerciseControls();
                         setTimeout(function() {

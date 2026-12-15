@@ -8,6 +8,24 @@ import org.mozilla.javascript.Context as RhinoContext
 import org.mozilla.javascript.ErrorReporter
 import org.mozilla.javascript.EvaluatorException
 import org.mozilla.javascript.Parser as RhinoParser
+import org.mozilla.javascript.Token
+import org.mozilla.javascript.ast.ArrayLiteral
+import org.mozilla.javascript.ast.Assignment
+import org.mozilla.javascript.ast.AstNode
+import org.mozilla.javascript.ast.AstRoot
+import org.mozilla.javascript.ast.BreakStatement
+import org.mozilla.javascript.ast.CatchClause
+import org.mozilla.javascript.ast.ContinueStatement
+import org.mozilla.javascript.ast.FunctionNode
+import org.mozilla.javascript.ast.LabeledStatement
+import org.mozilla.javascript.ast.Name
+import org.mozilla.javascript.ast.ObjectLiteral
+import org.mozilla.javascript.ast.ObjectProperty
+import org.mozilla.javascript.ast.PropertyGet
+import org.mozilla.javascript.ast.Scope
+import org.mozilla.javascript.ast.UnaryExpression
+import org.mozilla.javascript.ast.UpdateExpression
+import org.mozilla.javascript.ast.VariableDeclaration
 
 /**
  * Validates project filenames, filename-to-content type matching, real parser-backed
@@ -178,7 +196,10 @@ object WebCodeValidator {
             validateCompleteness(files).isEmpty()
     }
 
-    fun validateProjectFiles(files: Map<String, String>): ValidationReport {
+    fun validateProjectFiles(
+        files: Map<String, String>,
+        targetPlatformLabel: String = ""
+    ): ValidationReport {
         val issues = mutableListOf<ValidationIssue>()
         val htmlIds = mutableSetOf<String>()
 
@@ -318,7 +339,77 @@ object WebCodeValidator {
                 }
         }
 
+        if (targetPlatformLabel.isNotBlank()) {
+            issues.addAll(validateGamePlayability(files, targetPlatformLabel))
+        }
+
         return ValidationReport(issues)
+    }
+
+    /**
+     * Checks playability ergonomics for interactive HTML5 Touch games so keyboard-only games
+     * with no touch/pointer handlers are flagged before falsely reporting ready/playable.
+     */
+    fun validateGamePlayability(
+        files: Map<String, String>,
+        targetPlatformLabel: String
+    ): List<ValidationIssue> {
+        if (!targetPlatformLabel.contains("Touch", ignoreCase = true)) return emptyList()
+        val indexHtml = files["index.html"] ?: return emptyList()
+
+        val jsSources = buildList {
+            files.filterKeys { it.endsWith(".js", ignoreCase = true) }.forEach { (name, body) ->
+                add(Triple(name, body, 1))
+            }
+            Regex("""<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)</script>""", RegexOption.IGNORE_CASE)
+                .findAll(indexHtml)
+                .forEach { m ->
+                    val body = m.groupValues[1]
+                    if (body.isNotBlank() && !body.contains("__ppRun_")) {
+                        add(Triple("index.html", body, lineNumberAt(indexHtml, m.range.first)))
+                    }
+                }
+        }
+        if (jsSources.isEmpty()) return emptyList()
+
+        val combinedJs = jsSources.joinToString("\n") { it.second }
+        val keyRegex = Regex("""addEventListener\s*\(\s*['"]key(?:down|up|press)['"]|\.onkey(?:down|up|press)\s*=""", RegexOption.IGNORE_CASE)
+        val touchOrPointerRegex = Regex(
+            """addEventListener\s*\(\s*['"](?:pointerdown|pointerup|pointermove|touchstart|touchend|touchmove|mousedown|mousemove|click)['"]|\.(?:onpointerdown|ontouchstart|onmousedown|onclick)\s*=""",
+            RegexOption.IGNORE_CASE
+        )
+        val htmlTouchAttrs = Regex("""\b(?:onpointerdown|ontouchstart|onmousedown|data-key)\s*=""", RegexOption.IGNORE_CASE)
+        val nonRestartOnclickCount = Regex("""\bonclick\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .findAll(indexHtml)
+            .count { m ->
+                val handler = m.groupValues[1].lowercase()
+                !handler.contains("reset") && !handler.contains("restart") && !handler.contains("try")
+            }
+        val buttonCount = Regex("""<button\b""", RegexOption.IGNORE_CASE).findAll(indexHtml).count()
+
+        val hasKeyboard = keyRegex.containsMatchIn(combinedJs) ||
+            Regex("""\bonkeydown\s*=""", RegexOption.IGNORE_CASE).containsMatchIn(indexHtml)
+        val hasTouchOrPointer = touchOrPointerRegex.containsMatchIn(combinedJs) ||
+            htmlTouchAttrs.containsMatchIn(indexHtml) ||
+            nonRestartOnclickCount > 0 ||
+            buttonCount >= 2
+
+        val issues = mutableListOf<ValidationIssue>()
+        if (hasKeyboard && !hasTouchOrPointer) {
+            val (srcFile, srcBody, baseLine) = jsSources.firstOrNull { keyRegex.containsMatchIn(it.second) } ?: jsSources.first()
+            val match = keyRegex.find(srcBody)
+            val line = if (match != null) baseLine + lineNumberAt(srcBody, match.range.first) - 1 else baseLine
+            issues.add(
+                ValidationIssue(
+                    fileName = srcFile,
+                    line = line,
+                    severity = ValidationSeverity.ERROR,
+                    code = "GAME_MISSING_TOUCH_CONTROLS",
+                    message = "Keyboard-only controls detected without touch/pointer controls. Add a 'pointerdown' or 'touchstart' listener so touchscreen players can play."
+                )
+            )
+        }
+        return issues
     }
 
     fun validateHtml(fileName: String, html: String, existingFiles: Set<String>): List<ValidationIssue> {
@@ -1047,9 +1138,10 @@ object WebCodeValidator {
         }
         env.errorReporter = reporter
 
+        var astRoot: AstRoot? = null
         runCatching {
             val parser = RhinoParser(env, reporter)
-            parser.parse(js, fileName, 1)
+            astRoot = parser.parse(js, fileName, 1)
         }.onFailure { err ->
             if (astIssues.isEmpty()) {
                 val lineNum = (err as? EvaluatorException)?.lineNumber()?.takeIf { it > 0 }
@@ -1064,7 +1156,223 @@ object WebCodeValidator {
                 )
             }
         }
+        val parsedAst = astRoot
+        if (astIssues.isEmpty() && parsedAst != null) {
+            inspectJsAstSemantics(fileName, parsedAst, astIssues)
+        }
         return astIssues
+    }
+
+    private fun inspectJsAstSemantics(
+        fileName: String,
+        astRoot: AstRoot,
+        out: MutableList<ValidationIssue>
+    ) {
+        data class DeclInfo(val name: String, val isConst: Boolean, val line: Int)
+
+        val scopeDecls = HashMap<AstNode, MutableMap<String, DeclInfo>>()
+        val allDeclaredByName = linkedMapOf<String, DeclInfo>()
+        val declAndParamNodes = HashSet<AstNode>()
+
+        fun nearestScope(start: AstNode?, functionScoped: Boolean): AstNode {
+            var cur = start
+            while (cur != null) {
+                if (functionScoped) {
+                    if (cur is FunctionNode || cur is AstRoot) return cur
+                } else {
+                    if (cur is Scope) return cur
+                }
+                cur = cur.parent
+            }
+            return astRoot
+        }
+
+        fun collectBindingNames(target: AstNode?, dest: MutableList<Name>) {
+            when (target) {
+                is Name -> dest.add(target)
+                is ArrayLiteral -> target.elements?.forEach { collectBindingNames(it, dest) }
+                is ObjectLiteral -> target.elements?.forEach { prop ->
+                    val valNode = prop.right ?: prop.left
+                    collectBindingNames(valNode, dest)
+                }
+                is ObjectProperty -> collectBindingNames(target.right ?: target.left, dest)
+                is Assignment -> collectBindingNames(target.left, dest) // default parameter / destructuring default
+            }
+        }
+
+        // Pass 1: Collect all variable/const/function/param declarations per lexical/function scope
+        astRoot.visit { node ->
+            when (node) {
+                is VariableDeclaration -> {
+                    val isConst = node.type == Token.CONST
+                    val isVar = node.type == Token.VAR
+                    val targetScope = nearestScope(node.parent, functionScoped = isVar)
+                    val map = scopeDecls.getOrPut(targetScope) { linkedMapOf() }
+                    node.variables?.forEach { init ->
+                        val bound = mutableListOf<Name>()
+                        collectBindingNames(init.target, bound)
+                        bound.forEach { n ->
+                            declAndParamNodes.add(n)
+                            val line = n.lineno.takeIf { it > 0 } ?: node.lineno.coerceAtLeast(1)
+                            val info = DeclInfo(n.identifier, isConst, line)
+                            map.putIfAbsent(n.identifier, info)
+                            allDeclaredByName.putIfAbsent(n.identifier, info)
+                        }
+                    }
+                }
+                is FunctionNode -> {
+                    val fnScope = nearestScope(node.parent, functionScoped = true)
+                    node.functionName?.let { fnName ->
+                        declAndParamNodes.add(fnName)
+                        val info = DeclInfo(fnName.identifier, isConst = false, line = fnName.lineno.coerceAtLeast(1))
+                        scopeDecls.getOrPut(fnScope) { linkedMapOf() }.putIfAbsent(fnName.identifier, info)
+                        allDeclaredByName.putIfAbsent(fnName.identifier, info)
+                    }
+                    val bodyScope = scopeDecls.getOrPut(node) { linkedMapOf() }
+                    node.params?.forEach { p ->
+                        val bound = mutableListOf<Name>()
+                        collectBindingNames(p, bound)
+                        bound.forEach { n ->
+                            declAndParamNodes.add(n)
+                            val info = DeclInfo(n.identifier, isConst = false, line = n.lineno.coerceAtLeast(1))
+                            bodyScope[n.identifier] = info
+                            allDeclaredByName.putIfAbsent(n.identifier, info)
+                        }
+                    }
+                }
+                is CatchClause -> {
+                    node.varName?.let { catchVar ->
+                        declAndParamNodes.add(catchVar)
+                        val scope = nearestScope(node, functionScoped = false)
+                        val info = DeclInfo(catchVar.identifier, isConst = false, line = catchVar.lineno.coerceAtLeast(1))
+                        scopeDecls.getOrPut(scope) { linkedMapOf() }[catchVar.identifier] = info
+                        allDeclaredByName.putIfAbsent(catchVar.identifier, info)
+                    }
+                }
+            }
+            true
+        }
+
+        fun resolveDeclaration(refNode: AstNode, ident: String): DeclInfo? {
+            var cur: AstNode? = refNode
+            while (cur != null) {
+                if (cur is Scope) {
+                    val hit = scopeDecls[cur]?.get(ident)
+                    if (hit != null) return hit
+                }
+                cur = cur.parent
+            }
+            return null
+        }
+
+        val canonicalDeclared = allDeclaredByName.values.groupBy { it.name.lowercase().replace("_", "") }
+        val knownWebGlobals = setOf(
+            "window", "document", "console", "math", "date", "json", "array", "object", "string",
+            "number", "boolean", "promise", "set", "map", "weakmap", "weakset", "symbol", "bigint",
+            "localstorage", "sessionstorage", "requestanimationframe", "cancelanimationframe",
+            "settimeout", "cleartimeout", "setinterval", "clearinterval", "navigator", "location",
+            "history", "performance", "screen", "devicepixelratio", "innerwidth", "innerheight",
+            "audiocontext", "webkitaudiocontext", "image", "event", "customevent", "keyboardevent",
+            "mouseevent", "pointerevent", "touchevent", "url", "blob", "regexp", "error",
+            "parseint", "parsefloat", "isnan", "isfinite", "infinity", "nan", "undefined",
+            "globalthis", "alert", "confirm", "prompt", "fetch", "xmlhttprequest"
+        )
+
+        // Pass 2: Catch const reassignments & near-miss identifier typos (e.g. PICKLESIZE vs PICKLE_SIZE)
+        astRoot.visit { node ->
+            if (out.size >= 8) return@visit false
+            when (node) {
+                is Assignment -> {
+                    val left = node.left
+                    if (left is Name) {
+                        val decl = resolveDeclaration(node, left.identifier)
+                        if (decl != null && decl.isConst) {
+                            val errLine = node.lineno.takeIf { it > 0 } ?: left.lineno.coerceAtLeast(1)
+                            out.add(
+                                ValidationIssue(
+                                    fileName = fileName,
+                                    line = errLine,
+                                    severity = ValidationSeverity.ERROR,
+                                    code = "JS_CONST_REASSIGNMENT",
+                                    message = "Cannot reassign const variable '${decl.name}' (declared at line ${decl.line}). Change 'const' to 'let' or rename local variable."
+                                )
+                            )
+                        }
+                    }
+                }
+                is UpdateExpression -> {
+                    if (node.operator == Token.INC || node.operator == Token.DEC) {
+                        val op = node.operand
+                        if (op is Name) {
+                            val decl = resolveDeclaration(node, op.identifier)
+                            if (decl != null && decl.isConst) {
+                                val errLine = node.lineno.takeIf { it > 0 } ?: op.lineno.coerceAtLeast(1)
+                                out.add(
+                                    ValidationIssue(
+                                        fileName = fileName,
+                                        line = errLine,
+                                        severity = ValidationSeverity.ERROR,
+                                        code = "JS_CONST_REASSIGNMENT",
+                                        message = "Cannot increment/decrement const variable '${decl.name}' (declared at line ${decl.line}). Change 'const' to 'let'."
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+                is UnaryExpression -> {
+                    if (node.operator == Token.INC || node.operator == Token.DEC) {
+                        val op = node.operand
+                        if (op is Name) {
+                            val decl = resolveDeclaration(node, op.identifier)
+                            if (decl != null && decl.isConst) {
+                                val errLine = node.lineno.takeIf { it > 0 } ?: op.lineno.coerceAtLeast(1)
+                                out.add(
+                                    ValidationIssue(
+                                        fileName = fileName,
+                                        line = errLine,
+                                        severity = ValidationSeverity.ERROR,
+                                        code = "JS_CONST_REASSIGNMENT",
+                                        message = "Cannot increment/decrement const variable '${decl.name}' (declared at line ${decl.line}). Change 'const' to 'let'."
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+                is Name -> {
+                    if (node !in declAndParamNodes) {
+                        val parent = node.parent
+                        val isPropertyKey = (parent is PropertyGet && parent.property === node) ||
+                            (parent is ObjectProperty && parent.left === node) ||
+                            parent is LabeledStatement ||
+                            parent is BreakStatement ||
+                            parent is ContinueStatement
+                        val ident = node.identifier
+                        if (!isPropertyKey && ident.length >= 4 && ident !in allDeclaredByName &&
+                            ident.lowercase() !in knownWebGlobals
+                        ) {
+                            val matches = canonicalDeclared[ident.lowercase().replace("_", "")].orEmpty()
+                                .filter { it.name != ident }
+                            if (matches.size == 1) {
+                                val cand = matches.single()
+                                val errLine = node.lineno.takeIf { it > 0 }
+                                out.add(
+                                    ValidationIssue(
+                                        fileName = fileName,
+                                        line = errLine,
+                                        severity = ValidationSeverity.ERROR,
+                                        code = "JS_UNDEFINED_TYPO",
+                                        message = "'$ident' is not defined (did you mean '${cand.name}' declared at line ${cand.line}?)."
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            true
+        }
     }
 
     private fun validatePython(fileName: String, py: String): List<ValidationIssue> {

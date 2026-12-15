@@ -1707,4 +1707,129 @@ Line</h1>", "new": "<h1 id=\"t\">New</h1>",}}
         assertTrue("Context must focus opening brace line 16", ctx.contains("function initGame() {"))
         assertTrue("Context must focus mismatched line 96", ctx.contains("resetGame());"))
     }
+
+    @Test
+    fun `ast semantic checks catch const reassignment and typos while playability and line-shift guards prevent loops`() {
+        // 1. Reassigning or incrementing a const is caught statically with its declaration line;
+        //    shadowing const locally or mutating an object property passes cleanly.
+        val constBugLines = buildList {
+            add("<!DOCTYPE html><html><body><canvas id='game'></canvas><script>") // 1
+            add("const pickleEl = document.getElementById('game');") // 2
+            add("const PICKLE_SIZE = 50;") // 3
+            add("const state = { y: 100 };") // 4
+            for (i in 5..85) add("const pad$i = $i;")
+            add("function init() {") // 86
+            add("  pickleEl = document.createElement('div');") // 87 -> illegal reassignment of const line 2
+            add("  PICKLE_SIZE++;") // 88 -> illegal increment of const line 3
+            add("  state.y += 5;") // 89 -> valid property mutation
+            add("  const pad10 = 99;") // 90 -> valid local shadowed const
+            add("}")
+            add("</script></body></html>")
+        }.joinToString("\n")
+        val constReport = WebCodeValidator.validateProjectFiles(mapOf("index.html" to constBugLines))
+        assertFalse(constReport.isValid)
+        val constErrs = constReport.errors.filter { it.code == "JS_CONST_REASSIGNMENT" }
+        assertEquals(2, constErrs.size)
+        assertTrue(constErrs.any { it.line == 87 && it.message.contains("line 2") })
+        assertTrue(constErrs.any { it.line == 88 && it.message.contains("line 3") })
+
+        // ContextBuilder must focus BOTH the declaration line (2) and the bug line (87)
+        val focusCtx = StudioContextBuilder.buildPromptContext(
+            projectName = "Const Test",
+            activeFileName = "index.html",
+            allFiles = mapOf("index.html" to constBugLines),
+            deduplicatedErrors = emptyList(),
+            validationReport = constReport,
+            history = null,
+            maxBudgetChars = 4200,
+            maxTokenBudget = 900
+        )
+        assertTrue("Context must include const declaration line 2", focusCtx.contains("2: const pickleEl"))
+        assertTrue("Context must include reassignment line 87", focusCtx.contains("87:   pickleEl ="))
+
+        // 2. Near-miss undefined typo detection (PICKLESIZE vs PICKLE_SIZE) + keyboard-only touch check
+        val pickleLikeHtml = """
+            <!DOCTYPE html><html><body><div id="game-over"><button onclick="resetGame()">Try Again</button></div><script>
+            const PICKLE_SIZE = 50;
+            function resetGame() {}
+            function check(py, height) {
+              return py + PICKLESIZE > 600 - height;
+            }
+            document.addEventListener('keydown', (e) => { if (e.code === 'Space') resetGame(); });
+            const safeObj = { PICKLESIZE: 10 };
+            console.log(safeObj.PICKLESIZE, Math.max(1, 2));
+            </script></body></html>
+        """.trimIndent()
+        val typoReport = WebCodeValidator.validateProjectFiles(
+            files = mapOf("index.html" to pickleLikeHtml),
+            targetPlatformLabel = "HTML5 Procedural + Touch"
+        )
+        assertFalse(typoReport.isValid)
+        val typoErr = typoReport.errors.firstOrNull { it.code == "JS_UNDEFINED_TYPO" }
+        assertNotNull("Expected JS_UNDEFINED_TYPO for PICKLESIZE", typoErr)
+        assertEquals(5, typoErr!!.line)
+        assertTrue(typoErr.message.contains("PICKLE_SIZE"))
+        assertTrue(
+            "Expected keyboard-only touch error for HTML5 Procedural + Touch",
+            typoReport.errors.any { it.code == "GAME_MISSING_TOUCH_CONTROLS" }
+        )
+
+        // With pointerdown added and typo fixed, HTML5 Procedural + Touch validates cleanly
+        val fixedTouchHtml = pickleLikeHtml
+            .replace("PICKLESIZE >", "PICKLE_SIZE >")
+            .replace(
+                "document.addEventListener('keydown'",
+                "document.addEventListener('pointerdown', () => resetGame());\ndocument.addEventListener('keydown'"
+            )
+        val touchClean = WebCodeValidator.validateProjectFiles(
+            files = mapOf("index.html" to fixedTouchHtml),
+            targetPlatformLabel = "HTML5 Procedural + Touch"
+        )
+        assertTrue("Expected fixed touch game to pass, got: ${touchClean.summaryText()}", touchClean.isValid)
+
+        // 3. Shifted runtime line numbers must NOT cause false-positive regression rollback
+        val preConstErr = listOf(
+            DeduplicatedLogEntry(1L, "RUNTIME|index.html:296|Uncaught TypeError: Assignment to constant variable.", ConsoleSeverity.ERROR, "Uncaught TypeError: Assignment to constant variable.", "index.html", 296, "index.html:296", 1, "00:00:01", "00:00:01")
+        )
+        val shiftedConstErr = listOf(
+            DeduplicatedLogEntry(2L, "RUNTIME|index.html:295|Uncaught TypeError: Assignment to constant variable.", ConsoleSeverity.ERROR, "Uncaught TypeError: Assignment to constant variable.", "index.html", 295, "index.html:295", 1, "00:00:02", "00:00:02")
+        )
+        val shiftedEval = RepairDeltaComparator.evaluate(
+            preValidation = com.example.studio.ValidationReport(emptyList()),
+            preRuntimeErrors = preConstErr,
+            postValidation = com.example.studio.ValidationReport(emptyList()),
+            postVerification = PreviewVerificationResult(
+                readyState = "complete",
+                domNodeCount = 8,
+                canvasCount = 1,
+                nonZeroCanvasCount = 1,
+                canvasPainted = true,
+                bridgeTokenValid = true,
+                runtimeErrors = shiftedConstErr,
+                passed = false
+            ),
+            isWebProject = true
+        )
+        assertFalse("Same error shifted from line 296 to 295 must NOT trigger rollback_regression", shiftedEval.isRegression)
+
+        // 4. Instant Game Over on load is rejected from VERIFIED_FIXED even with 0 console errors
+        val instantDeathEval = RepairDeltaComparator.evaluate(
+            preValidation = com.example.studio.ValidationReport(emptyList()),
+            preRuntimeErrors = emptyList(),
+            postValidation = com.example.studio.ValidationReport(emptyList()),
+            postVerification = PreviewVerificationResult(
+                readyState = "complete",
+                domNodeCount = 8,
+                canvasCount = 1,
+                nonZeroCanvasCount = 1,
+                canvasPainted = true,
+                instantGameOver = true,
+                bridgeTokenValid = true,
+                passed = true
+            ),
+            isWebProject = true
+        )
+        assertFalse(instantDeathEval.isZeroErrorVerified)
+        assertTrue(instantDeathEval.reason.contains("Game Over", ignoreCase = true))
+    }
 }

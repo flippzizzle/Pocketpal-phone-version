@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><link rel="icon" href="data:,">
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Pickle Flyer</title>
+    <style>
+        body {
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            margin: 0;
+            background-color: #f0f0f0;
+            font-family: sans-serif;
+            overflow: hidden; /* Prevent scrollbars */
+        }
+
+        #game-container {
+            position: relative;
+            width: 400px;
+            height: 600px;
+            background-color: #70c5ce; /* Sky blue background */
+            border: 5px solid #333;
+            overflow: hidden; /* Keep obstacles inside */
+        }
+
+        #pickle {
+            position: absolute;
+            width: 50px;
+            height: 50px;
+            background-color: #8bc34a; /* Pickle green */
+            border-radius: 50% 50% 10px 10px; /* Slightly oval pickle shape */
+            left: 50px;
+            bottom: 50px;
+            transition: transform 0.1s; /* Smooth rotation */
+            box-shadow: 0 4px 0 #558b2f; /* Simple shadow for depth */
+        }
+
+        /* Simple representation of the pickle's "eyes" */
+        #pickle::before, #pickle::after {
+            content: '';
+            position: absolute;
+            width: 8px;
+            height: 8px;
+            background-color: black;
+            border-radius: 50%;
+            top: 15px;
+        }
+        #pickle::before { left: 15px; }
+        #pickle::after { right: 15px; }
+
+        .pipe {
+            position: absolute;
+            width: 60px;
+            background-color: #2e7d32; /* Darker green for obstacles */
+            border: 3px solid #1b5e20;
+        }
+
+        .top-pipe {
+            top: 0;
+        }
+
+        .bottom-pipe {
+            bottom: 0;
+        }
+
+        #score {
+            position: absolute;
+            top: 20px;
+            width: 100%;
+            text-align: center;
+            font-size: 40px;
+            color: white;
+            text-shadow: 2px 2px 4px #000;
+            z-index: 10;
+        }
+
+        #game-over {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            background-color: rgba(0, 0, 0, 0.8);
+            color: white;
+            padding: 20px 40px;
+            border-radius: 10px;
+            text-align: center;
+            display: none; /* Hidden by default */
+            z-index: 20;
+        }
+
+        #game-over button {
+            padding: 10px 20px;
+            font-size: 18px;
+            cursor: pointer;
+            margin-top: 15px;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="game-container">
+        <div id="score">0</div>
+        <div id="pickle"></div>
+        <div id="game-over">
+            <h1>Game Over!</h1>
+            <p>Your pickle flew for <span id="final-score">0</span> points.</p>
+            <button onclick="resetGame()">Try Again</button>
+        </div>
+    </div>
+
+    <script>
+        // --- Game Constants ---
+        const GAME_WIDTH = 400;
+        const GAME_HEIGHT = 600;
+        const PICKLE_SIZE = 50;
+        const GRAVITY = 0.5;
+        const JUMP_STRENGTH = -10;
+        const PIPE_WIDTH = 60;
+        const PIPE_GAP = 150; // Vertical gap between top and bottom pipes
+        const PIPE_SPEED = 3;
+        const PIPE_SPAWN_RATE = 1500; // Milliseconds
+
+        // --- Game State Variables ---
+        let pickle = {
+            y: GAME_HEIGHT / 2,
+            x: 50,
+            velocity: 0,
+            rotation: 0
+        };
+
+        let pipes = [];
+        let score = 0;
+        let gameLoop;
+        let isGameOver = false;
+        let lastPipeTime = 0;
+
+        // --- DOM Elements ---
+        const container = document.getElementById('game-container');
+        const pickleEl = document.getElementById('pickle');
+        const scoreEl = document.getElementById('score');
+        const gameOverEl = document.getElementById('game-over');
+        const finalScoreEl = document.getElementById('final-score');
+
+        // --- Core Functions ---
+
+        function createPipe() {
+            // Random height for the top pipe, ensuring a gap exists
+            const minPipeHeight = 50;
+            const maxPipeHeight = GAME_HEIGHT - PIPE_GAP - minPipeHeight;
+            const topHeight = Math.floor(Math.random() * (maxPipeHeight - minPipeHeight + 1)) + minPipeHeight;
+            
+            const bottomHeight = GAME_HEIGHT - topHeight - PIPE_GAP;
+
+            // Top Pipe
+            const topPipe = document.createElement('div');
+            topPipe.classList.add('pipe', 'top-pipe');
+            topPipe.style.height = `${topHeight}px`;
+            topPipe.style.left = `${GAME_WIDTH}px`;
+            topPipe.dataset.passed = false; // Track if the pickle passed this pipe
+            container.appendChild(topPipe);
+            pipes.push({ element: topPipe, height: topHeight, x: GAME_WIDTH, passed: false });
+
+            // Bottom Pipe
+            const bottomPipe = document.createElement('div');
+            bottomPipe.classList.add('pipe', 'bottom-pipe');
+            bottomPipe.style.height = `${bottomHeight}px`;
+            bottomPipe.style.left = `${GAME_WIDTH}px`;
+            container.appendChild(bottomPipe);
+            pipes.push({ element: bottomPipe, height: bottomHeight, x: GAME_WIDTH, passed: false });
+        }
+
+        function update() {
+            if (isGameOver) return;
+
+            // 1. Apply Gravity and Update Pickle Position
+            pickle.velocity += GRAVITY;
+            pickle.y += pickle.velocity;
+
+            // Update pickle rotation based on velocity (visual feedback)
+            pickle.rotation = Math.min(90, Math.max(-90, pickle.velocity * 5));
+            pickleEl.style.transform = `rotate(${pickle.rotation}deg)`;
+
+            // 2. Check for Ground/Ceiling Collision
+            if (pickle.y + PICKLE_SIZE > GAME_HEIGHT || pickle.y < 0) {
+                endGame();
+                return;
+            }
+
+            // 3. Move and Check Pipes
+            const now = Date.now();
+            if (now - lastPipeTime > PIPE_SPAWN_RATE) {
+                createPipe();
+                lastPipeTime = now;
+            }
+
+            for (let i = pipes.length - 1; i >= 0; i--) {
+                const pipe = pipes[i];
+                pipe.x -= PIPE_SPEED;
+                pipe.element.style.left = `${pipe.x}px`;
+
+                // Collision Detection
+                if (
+                    pickle.x < pipe.x + PIPE_WIDTH &&
+                    pickle.x + PICKLE_SIZE > pipe.x &&
+                    (pickle.y < pipe.height || pickle.y + PICKLESIZE > GAME_HEIGHT - pipe.height)
+                ) {
+                    // This is a simplified collision check. We need to check against both top and bottom pipes.
+                    // A more robust check would involve checking the specific pipe element type.
+                    // For simplicity in this demo, we'll check if the pickle is in the pipe's X range AND not in the gap.
+                    
+                    // Let's refine the collision check:
+                    const pipeElement = pipe.element;
+                    const pipeRect = pipeElement.getBoundingClientRect();
+                    const containerRect = container.getBoundingClientRect();
+
+                    if (
+                        pickle.x < pipeRect.right &&
+                        pickle.x + PICKLE_SIZE > pipeRect.left &&
+                        (pickle.y < pipeRect.top || pickle.y + PICKLE_SIZE > pipeRect.bottom)
+                    ) {
+                        
+                        endGame();
+                        return;
+                    }
+                }
+
+                // Scoring
+                if (pipe.x + PIPE_WIDTH < pickle.x && !pipe.passed) {
+                    score++;
+                    scoreEl.textContent = score;
+                    pipe.passed = true;
+                }
+
+                // Remove off-screen pipes
+                if (pipe.x + PIPE_WIDTH < 0) {
+                    pipe.element.remove();
+                    pipes.splice(i, 1);
+                }
+            }
+            requestAnimationFrame(update);
+        }
+
+        function jump() {
+            if (isGameOver) return;
+            pickle.velocity = JUMP_STRENGTH;
+        }
+
+        function endGame() {
+            isGameOver = true;
+            cancelAnimationFrame(gameLoop);
+            finalScoreEl.textContent = score;
+            gameOverEl.style.display = 'block';
+        
+        }
+
+        function resetGame() {
+            // Clear existing pipes
+            pipes.forEach(pipe => pipe.element.remove());
+            
+            pipes = [];
+            
+            // Reset state
+            pickle.y = GAME_HEIGHT / 2;
+            pickle.velocity = 0;
+            
+            score = 0;
+            scoreEl.textContent = 0;
+            isGameOver = false;
+            gameOverEl.style.display = 'none';
+            
+            
+            // Start the loop
+            gameLoop = requestAnimationFrame(update);
+        }
+
+        // --- Event Listeners ---
+        document.addEventListener('keydown', (e) => {
+            if (e.code === 'Space' || e.code ==='ArrowUp') {
+                if (!isGameOver) {
+                    pickle.velocity = JUMP_STRENGTH;
+                } else {
+                    resetGame();
+                }
+            }
+        });
+
+        // --- Initialization ---
+        function init() {
+            // Set initial game state
+            score = 0;
+            isGameOver = false;
+            
+            // Create the pickle element
+            const pickleEl = document.createElement('div');
+            pickleEl.className = 'pickle';
+            document.getElementById('game-container').appendChild(pickleEl);
+            
+            // Create the score element
+            const scoreEl = document.getElementById('score');
+            
+            // Create the game over element
+            const gameOverEl = document.getElementById('game-over');
+            
+            // Start the game
+            resetGame();
+        }
+
+        // Start the game when the page loads
+        window.onload = init;
+</script>
+</body>
+</html>

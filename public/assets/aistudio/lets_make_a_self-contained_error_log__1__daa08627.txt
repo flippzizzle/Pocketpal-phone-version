@@ -1,0 +1,47 @@
+=== PocketPal Studio Error & Verification Log ===
+Generated: 2026-12-14 22:22:55 EST
+Project: lets make a self-contained
+Target Platform: HTML5 Procedural + Touch
+
+--- Static Validation ---
+Static validation passed (0 errors, 0 warnings).
+
+--- Latest Live Preview Functional Verification ---
+Status: PASSED
+DOM readyState=complete, nodes=11, canvases=0/0, frameTick=true
+  * DOM (11 nodes), canvas (0/0), RAF=15, controls=1
+
+--- Deduplicated Console & Runtime Events (0) ---
+(No console events)
+
+--- Repair Attempt History (6) ---
+[2026-12-14 22:20:17] Partially Improved (3 iter, tools=patch_file(err),patch_file(ok),incremental_static_saved(2->1))
+  Prompt: Diagnose and fix all static validation and runtime console errors cleanly.
+  Before errors (4): STATIC|index.html:260|JS_MISMATCHED_BRACKET; STATIC|index.html:312|JS_UNEXPECTED_CLOSE; ERROR|index.html:260|uncaught syntaxerror: malformed arrow function parameter list; ERROR|index.html:109|uncaught referenceerror: resetgame is not defined
+  After errors (1): STATIC|index.html:312|JS_UNEXPECTED_CLOSE
+  Summary: Partially improved after 3 attempt(s): Incremental static fix: errors reduced from 2 to 1.
+[2026-12-14 22:21:08] Rolled Back (Regression) (3 iter, tools=patch_file(err),patch_file(ok),rollback_regression)
+  Prompt: Diagnose and fix all static validation and runtime console errors cleanly.
+  Before errors (4): STATIC|index.html:312|JS_UNEXPECTED_CLOSE; ERROR|index.html:260|uncaught syntaxerror: malformed arrow function parameter list; ERROR|index.html:109|uncaught referenceerror: resetgame is not defined; ERROR|index.html:312|uncaught syntaxerror: unexpected token '}'
+  After errors (2): STATIC|index.html:312|JS_UNEXPECTED_CLOSE; ERROR|index.html:296|uncaught typeerror: assignment to constant variable.
+  Summary: Rolled back to checkpoint cp_1797304846480_9c81ff: all attempted patches caused regressions or failed checks. Last reason: [TOOL patch_file] -> Syntax/validation error in 'index.html' — edit NOT staged: | - index.html:312 (JS_UNEXPECTED_CLOSE): Unexpected closing '}' in JavaScript.
+[2026-12-14 22:21:25] Partially Improved (3 iter, tools=patch_file(err),patch_file(dup_skipped),patch_file(ok))
+  Prompt: Diagnose and fix all static validation and runtime console errors cleanly.
+  Before errors (4): STATIC|index.html:312|JS_UNEXPECTED_CLOSE; ERROR|index.html:296|uncaught typeerror: assignment to constant variable.; ERROR|index.html:312|uncaught syntaxerror: unexpected token '}'; ERROR|index.html:109|uncaught referenceerror: resetgame is not defined
+  After errors (1): ERROR|index.html:296|uncaught typeerror: assignment to constant variable.
+  Summary: Partially improved after 3 attempt(s): Partially improved: errors reduced from 4 to 1.
+[2026-12-14 22:21:46] Rolled Back (Regression) (3 iter, tools=patch_file(ok),rollback_regression,patch_file(dup_skipped))
+  Prompt: Diagnose and fix all static validation and runtime console errors cleanly.
+  Before errors (1): ERROR|index.html:296|uncaught typeerror: assignment to constant variable.
+  After errors (1): ERROR|index.html:296|uncaught typeerror: assignment to constant variable.
+  Summary: Rolled back to checkpoint cp_1797304888693_ca4495: all attempted patches caused regressions or failed checks. Last reason: DUPLICATE SKIPPED: Identical patch for 'index.html' already failed previously. Try a different fix.
+[2026-12-14 22:22:10] Rolled Back (Regression) (3 iter, tools=patch_file(ok),rollback_regression,patch_file(dup_skipped))
+  Prompt: Diagnose and fix all static validation and runtime console errors cleanly.
+  Before errors (1): ERROR|index.html:296|uncaught typeerror: assignment to constant variable.
+  After errors (1): ERROR|index.html:296|uncaught typeerror: assignment to constant variable.
+  Summary: Rolled back to checkpoint cp_1797304912998_7d8696: all attempted patches caused regressions or failed checks. Last reason: DUPLICATE SKIPPED: Identical patch for 'index.html' already failed previously. Try a different fix.
+[2026-12-14 22:22:36] Verified Fixed (3 iter, tools=patch_file(ok),rollback_regression)
+  Prompt: Diagnose and fix all static validation and runtime console errors cleanly.
+  Before errors (1): ERROR|index.html:296|uncaught typeerror: assignment to constant variable.
+  After errors (0): none
+  Summary: Verified fixed: 0 static errors, 0 runtime errors, DOM & canvas functional checks passed.

@@ -173,7 +173,16 @@ object RepairDeltaComparator {
                     reason = "Regression: preview verification bridge token invalid or mismatched."
                 )
             }
-            val newlyIntroducedRuntime = postRuntimeSigs - preRuntimeSigs
+            fun normalizedRuntimeKey(log: DeduplicatedLogEntry): String =
+                "${log.mappedFile}|${log.message.replace(Regex("\\d+"), "#").trim().lowercase()}"
+
+            val preNormKeys = preRuntimeErrors
+                .filter { it.severity == ConsoleSeverity.ERROR }
+                .map(::normalizedRuntimeKey)
+                .toSet()
+            val newlyIntroducedRuntime = postVerification.runtimeErrors
+                .filter { it.severity == ConsoleSeverity.ERROR && normalizedRuntimeKey(it) !in preNormKeys }
+                .map { it.signature }
             if (newlyIntroducedRuntime.isNotEmpty()) {
                 return DeltaEvaluation(
                     preSignatures = preSigs,
@@ -215,10 +224,12 @@ object RepairDeltaComparator {
                 )
             }
             val canvasBlank = postVerification.canvasCount > 0 && !postVerification.canvasPainted
-            val zeroErrors = postSigs.isEmpty() && postVerification.passed && !canvasBlank
-            val improved = (postSigs.size < preSigs.size && !canvasBlank) || (preSigs.isEmpty() && zeroErrors)
+            val immediateGameOver = postVerification.instantGameOver
+            val zeroErrors = postSigs.isEmpty() && postVerification.passed && !canvasBlank && !immediateGameOver
+            val improved = (postSigs.size < preSigs.size && !canvasBlank && !immediateGameOver) || (preSigs.isEmpty() && zeroErrors)
             val reason = when {
                 zeroErrors -> "Verified fixed: 0 static errors, 0 runtime errors, DOM & canvas functional checks passed."
+                immediateGameOver -> "Game triggered 'Game Over' immediately on load before player input; wait on Title state until first tap/key and fix collision bounds."
                 canvasBlank && postSigs.isEmpty() -> "Canvas element did not draw any visible pixels (blank canvas)."
                 improved -> "Partially improved: errors reduced from ${preSigs.size} to ${postSigs.size}."
                 else -> "No improvement: ${postSigs.size} error(s) remain."
@@ -269,7 +280,7 @@ class StudioRepairOrchestrator(
         workspace.recoverProjectIfInterrupted(project)
         val initialFiles = workspace.readAllProjectFiles(project)
         val isWebProject = "index.html" in initialFiles
-        val preValidation = WebCodeValidator.validateProjectFiles(initialFiles)
+        val preValidation = WebCodeValidator.validateProjectFiles(initialFiles, targetPlatformLabel)
         val history = workspace.loadDebugHistory(project)
         val checkpoint = workspace.createCheckpoint(project, "Pre-repair: ${task.take(48)}")
 
@@ -324,7 +335,7 @@ class StudioRepairOrchestrator(
 
                 saveState(RepairPipelinePhase.PLAN)
                 val currentFiles = executor.snapshotWorkingFiles()
-                val currentValidation = WebCodeValidator.validateProjectFiles(currentFiles)
+                val currentValidation = WebCodeValidator.validateProjectFiles(currentFiles, targetPlatformLabel)
                 val currentRuntimeErrors = lastVerification?.runtimeErrors ?: baselineRuntimeErrors
                 val attemptDisplayIdx = (repairAttemptsUsed + 1).coerceAtMost(maxIterations)
 
@@ -550,7 +561,7 @@ class StudioRepairOrchestrator(
 
                 saveState(RepairPipelinePhase.VALIDATE)
                 val candidateFiles = executor.snapshotWorkingFiles()
-                val postValidation = WebCodeValidator.validateProjectFiles(candidateFiles)
+                val postValidation = WebCodeValidator.validateProjectFiles(candidateFiles, targetPlatformLabel)
                 val completenessOk = WebCodeValidator.validateCompleteness(candidateFiles).isEmpty()
 
                 if (editAppliedThisRound && postValidation.isValid && completenessOk) {
@@ -726,7 +737,7 @@ class StudioRepairOrchestrator(
 
             // Bounded retries exhausted -> determine honest final status
             val finalFiles = workspace.readAllProjectFiles(project)
-            val finalValidation = WebCodeValidator.validateProjectFiles(finalFiles)
+            val finalValidation = WebCodeValidator.validateProjectFiles(finalFiles, targetPlatformLabel)
             val finalDelta = bestDelta
             val finalStatus = when {
                 finalDelta != null && finalDelta.isImproved -> RepairOutcomeStatus.IMPROVED_PARTIAL
@@ -981,14 +992,14 @@ class StudioRepairOrchestrator(
                 }
                 else -> {
                     appendLine("You are PocketPal Senior HTML5 Canvas Game Engineer running locally on Android.")
-                    appendLine("Target: Self-contained, genuinely fun, polished mobile+desktop HTML5 game running 100% offline (ZERO external URLs, CDNs, or external images/audio).")
+                    appendLine("Target: Self-contained, genuinely fun, playable mobile+desktop HTML5 game running 100% offline (ZERO external URLs, CDNs, or external images/audio).")
                     appendLine("Output 3 cleanly separated files labeled before their fenced code blocks: `index.html`, `style.css`, and `game.js`.")
                     appendLine("- `index.html`: `<meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no\">`, links `style.css`, `<canvas id=\"game\">`, crisp HUD overlay (`#score`, `#status`), accessible Start/Restart button, and `<script src=\"game.js\"></script>`.")
                     appendLine("- `style.css`: full-viewport responsive layout (`margin:0; overflow:hidden; touch-action:none`), non-zero styled `#game` canvas, modern HUD badges & touch controls.")
-                    appendLine("- `game.js`: complete game architecture with `ResizeObserver`/resize DPR canvas sizing, clamped delta-time `requestAnimationFrame` (`dt = Math.min(0.05, ...)`), rich procedural Canvas 2D art/particles/maps, `TITLE` -> `PLAYING` -> `GAME_OVER` state machine, WebAudio SFX unlocked on first gesture, smooth pointer/touch + keyboard controls, and verified matching DOM IDs.")
+                    appendLine("- `game.js`: ALWAYS draw game entities and collisions on `<canvas id=\"game\">` with Canvas 2D (`ctx`), NEVER fragile CSS `div` positions. Use clamped delta-time `requestAnimationFrame` (`dt = Math.min(0.05, ...)`), `TITLE` (waiting for first tap/key) -> `PLAYING` -> `GAME_OVER` state machine (never instant Game Over on load!), WebAudio SFX, BOTH touch/pointer (`pointerdown` on canvas/screen + on-screen buttons) AND keyboard controls, and `let` (never `const`) for any reassigned variables.")
                 }
             }
-            appendLine("CRITICAL QUALITY RULES: Complete every function (no `// TODO`, `...`, or ellipsis truncation), balance every brace/paren/quote, and NEVER mix HTML, CSS, and JS in the wrong file.")
+            appendLine("CRITICAL QUALITY RULES: Complete every function (no `// TODO`, `...`, or ellipsis truncation), balance every brace/paren/quote, double-check variable names, never reassign `const`, and NEVER mix HTML, CSS, and JS in the wrong file.")
             appendLine("COMPACTNESS FOR COMPLEX APPS: Keep code clean, concise, and modular (~120-240 lines per file, data-driven arrays/loops instead of verbose boilerplate) so the full project finishes cleanly without cutoffs.")
             if (extraMemoryBlock.isNotBlank()) {
                 appendLine()
@@ -1236,7 +1247,7 @@ class StudioRepairOrchestrator(
         workspace.replaceAllProjectFiles(project, finalFiles)
 
         val allAfterWrite = workspace.readAllProjectFiles(project)
-        val staticReport = WebCodeValidator.validateProjectFiles(allAfterWrite)
+        val staticReport = WebCodeValidator.validateProjectFiles(allAfterWrite, targetPlatformLabel)
 
         if (isNativeAnbernic) {
             return AutonomousRepairReport(
@@ -1262,6 +1273,7 @@ class StudioRepairOrchestrator(
             runtimeVerify = previewVerifier(project, bundle)
             val canvasOk = runtimeVerify.canvasCount == 0 || runtimeVerify.canvasPainted
             if (runtimeVerify.passed && runtimeVerify.bridgeTokenValid && canvasOk &&
+                !runtimeVerify.instantGameOver &&
                 runtimeVerify.runtimeErrors.none { it.severity == ConsoleSeverity.ERROR }
             ) {
                 workspace.saveRepairTaskState(
@@ -1290,19 +1302,24 @@ class StudioRepairOrchestrator(
             }
         }
 
-        // Static or runtime errors detected on newly generated project -> auto-repair cleanly!
+        // Static, playability, or runtime errors detected on newly generated project -> auto-repair cleanly!
         val baselineErrs = runtimeVerify?.runtimeErrors.orEmpty()
         val entryScript = listOf("app.js", "game.js").firstOrNull { it in allAfterWrite } ?: "index.html"
+        val repairTaskDesc = if (runtimeVerify?.instantGameOver == true) {
+            "Fix instant Game Over on load (wait on a Title/Ready screen until first tap/key and fix physics/bounds) plus any remaining errors so the game is playable."
+        } else {
+            "Fix all syntax, playability/touch-control, DOM, or rendering errors in this newly generated project so it runs cleanly in Preview."
+        }
         return runAutonomousTask(
             project = project,
-            task = "Fix all syntax, DOM, or rendering errors in this newly generated project so it runs cleanly in Preview.",
+            task = repairTaskDesc,
             activeFileName = entryScript,
             targetPlatformLabel = targetPlatformLabel,
             extraMemoryBlock = "",
             baselineRuntimeErrors = baselineErrs,
             maxContextChars = maxContextChars,
             useCodingPreset = true,
-            maxIterations = 3,
+            maxIterations = 4,
             previewVerifier = previewVerifier,
             onProgress = onProgress
         )

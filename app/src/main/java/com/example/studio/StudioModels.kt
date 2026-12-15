@@ -88,6 +88,7 @@ data class PreviewVerificationResult(
     val controlsTestedCount: Int = 0,
     val canvasPixelDelta: Boolean = false,
     val domStateDelta: Boolean = false,
+    val instantGameOver: Boolean = false,
     val durationMs: Long = 0L,
     val runtimeErrors: List<DeduplicatedLogEntry> = emptyList(),
     val functionalCheckNotes: List<String> = emptyList(),

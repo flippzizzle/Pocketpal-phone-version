@@ -107,8 +107,8 @@ object StudioContextBuilder {
                     appendLine("- [RUNTIME ${log.severity.name}] $loc$countNote: ${log.message}")
                 }
 
-                // Provide exact unnumbered lines around top error spots (including referenced opening brace lines or file tail on EOF truncation)
-                val openedLineRegex = Regex("""opened\s+(?:on|at)\s+line\s+(\d+)""", RegexOption.IGNORE_CASE)
+                // Provide exact unnumbered lines around top error spots (including referenced opening/declaration lines or file tail on EOF truncation)
+                val openedLineRegex = Regex("""(?:opened|declared)\s+(?:on|at)\s+line\s+(\d+)""", RegexOption.IGNORE_CASE)
                 val errorTargets = buildList {
                     validationReport.errors.forEach { err ->
                         if (err.fileName in allFiles) {
@@ -167,7 +167,7 @@ object StudioContextBuilder {
 
         val fileSections = mutableListOf<String>()
         val omittedFiles = mutableListOf<String>()
-        val openedLineRegex = Regex("""opened\s+(?:on|at)\s+line\s+(\d+)""", RegexOption.IGNORE_CASE)
+        val openedLineRegex = Regex("""(?:opened|declared)\s+(?:on|at)\s+line\s+(\d+)""", RegexOption.IGNORE_CASE)
 
         for (name in priorityOrder) {
             val content = allFiles[name].orEmpty()
